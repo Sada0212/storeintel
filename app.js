@@ -1,7 +1,22 @@
-/* StoreIntel PWA — app.js v61
-   Two-phase flow:
-   SETUP (once): store name → upload mapping.xlsx → review → save
-   MONTHLY:      pick POS excel + optional NP file → generate report
+/* StoreIntel PWA — app.js v64
+   Flow (v64):
+   SETUP (once):  store name only
+   HOME (one page, every month): two cards —
+     📊 Sales Report        → sales mapping + sales file
+     📋 Opportunity Report  → NP mapping (optional) + NP register
+   Upload EITHER card or BOTH. Generate builds whatever was added:
+     sales only → sales report · NP only → Opportunity report ·
+     both → both + toggle (+ warning if the two periods differ).
+
+   v64 CHANGE FROM v61 (decision DEC-UPLOAD-v1.0, 2026-12-01):
+   - Removed the sales gates that blocked an NP-only report:
+       startGenerate() returned early without a sales file;
+       setup could not be finished without a sales mapping;
+       loadFromStorage() returned null without a sales mapping.
+   - All four uploads (2 mappings + 2 data files) moved onto one page.
+   - Sales and NP pipelines run independently: if one file fails, the
+     other report still renders and the failure is shown in the header.
+   - "Change store" now also clears both mapping files.
 
    v61 CHANGE FROM v60:
    The Mapping Review screen's Opportunity tab was hiding itself
@@ -200,27 +215,46 @@ async function idbDeleteReport(id) {
 }
 
 function loadFromStorage() {
+  // v64: store name alone is a valid saved state — the sales mapping is
+  // now optional (needed only when a sales file is uploaded). Previously
+  // this returned null without a sales mapping, which forced every user
+  // through the sales setup before the Opportunity report was reachable.
   try {
     const name    = localStorage.getItem(STORE_KEY);
+    if (!name) return null;
     const mapping = localStorage.getItem(MAPPING_KEY);
     const b64     = localStorage.getItem(MAPPING_B64KEY);
-    if (name && mapping) {
-      // Always re-parse mapping from raw file if available — picks up any new field aliases
-      if (b64) {
-        try {
-          const buf = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
-          const fresh = Ingestion.readMappingFile(buf);
-          return { storeName: name, mappingData: fresh, mappingB64: b64 };
-        } catch(e) { /* fall through to saved mapping */ }
-      }
-      return { storeName: name, mappingData: JSON.parse(mapping) };
+    let mappingData = null;
+    // Always re-parse mapping from raw file if available — picks up any new field aliases
+    if (b64) {
+      try {
+        const buf = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
+        mappingData = Ingestion.readMappingFile(buf);
+      } catch(e) { /* fall through to saved mapping */ }
     }
+    if (!mappingData && mapping) {
+      try { mappingData = JSON.parse(mapping); } catch(e) {}
+    }
+    return { storeName: name, mappingData, mappingB64: b64 };
   } catch(e) {}
   return null;
 }
 
+// v64: true only when a sales mapping exists AND has every required field
+function hasSalesMapping(mappingData) {
+  if (!mappingData || !mappingData.mapping) return false;
+  return Ingestion.MANDATORY_FIELDS.every(f => !!mappingData.mapping[f]);
+}
+
 function clearStorage() {
-  try { localStorage.removeItem(STORE_KEY); localStorage.removeItem(MAPPING_KEY); } catch(e) {}
+  // v64: also clears raw sales mapping + Opportunity mapping, so
+  // "Change store" really starts clean (v63 left both behind).
+  try {
+    localStorage.removeItem(STORE_KEY);
+    localStorage.removeItem(MAPPING_KEY);
+    localStorage.removeItem(MAPPING_B64KEY);
+    localStorage.removeItem('si_opp_mapping_b64');
+  } catch(e) {}
 }
 
 // ── SCREEN ROUTER ─────────────────────────────────────────────────
@@ -265,95 +299,22 @@ window.addEventListener('offline', updateNetworkStatus);
 // SETUP SCREEN — store name + mapping file
 // ══════════════════════════════════════════════════════════════════
 function initSetupScreen() {
-  const storeInput    = document.getElementById('setup-store-name');
-  const mappingZone   = document.getElementById('mapping-upload-zone');
-  const mappingInput  = document.getElementById('mapping-file-input');
-  const mappingNameEl = document.getElementById('mapping-file-name');
-  const continueBtn   = document.getElementById('btn-setup-continue');
-
-  // Drag & drop
-  mappingZone.addEventListener('dragover',  e => { e.preventDefault(); mappingZone.classList.add('drag-over'); });
-  mappingZone.addEventListener('dragleave', ()  => mappingZone.classList.remove('drag-over'));
-  mappingZone.addEventListener('drop', e => {
-    e.preventDefault(); mappingZone.classList.remove('drag-over');
-    if (e.dataTransfer.files[0]) handleMappingFile(e.dataTransfer.files[0]);
-  });
-  mappingInput.addEventListener('change', () => {
-    if (mappingInput.files[0]) handleMappingFile(mappingInput.files[0]);
-  });
+  // v64: setup is now ONLY the store name. All file uploads (both
+  // mappings, both data files) live together on the home screen.
+  const storeInput  = document.getElementById('setup-store-name');
+  const continueBtn = document.getElementById('btn-setup-continue');
 
   storeInput.addEventListener('input', () => {
     state.storeName = storeInput.value.trim();
-    checkSetupReady();
+    continueBtn.disabled = !state.storeName;
   });
 
-  function handleMappingFile(file) {
-    if (!file.name.match(/\.(xlsx|xls)$/i)) { showToast('Please pick the mapping .xlsx file'); return; }
-    state.mappingFileName = file.name;
-    mappingNameEl.textContent = file.name.length > 35
-      ? file.name.substring(0, 32) + '...'
-      : file.name;
-    mappingNameEl.classList.remove('hidden');
-    readFileAsArrayBuffer(file).then(buf => {
-      state.mappingFileBuffer = buf;
-      checkSetupReady();
-    }).catch(() => showToast('Could not read that file'));
-  }
-
-  function checkSetupReady() {
-    continueBtn.disabled = !(state.storeName && state.mappingFileBuffer);
-  }
-
-  // ── Opportunity mapping upload in setup (v55) ──────────────────
-  const oppMappingZone  = document.getElementById('opp-mapping-upload-zone');
-  const oppMappingInput = document.getElementById('opp-mapping-file-input');
-  const oppMappingName  = document.getElementById('opp-mapping-file-name');
-
-  function handleOppMappingFile(file) {
-    if (!file.name.match(/\.(xlsx|xls)$/i)) {
-      showToast('Please pick the Opportunity mapping .xlsx file'); return;
-    }
-    const reader = new FileReader();
-    reader.onload = function(e) {
-      const base64 = e.target.result.split(',')[1];
-      localStorage.setItem('si_opp_mapping_b64', base64);
-      if (typeof parseOppMappingTemplate === 'function') {
-        const tmpl = parseOppMappingTemplate(base64);
-        if (oppMappingName) {
-          oppMappingName.textContent = '✅ ' + file.name + ' (' + tmpl.filledCount + ' fields)';
-          oppMappingName.classList.remove('hidden');
-        }
-        showToast('Opportunity mapping saved — ' + tmpl.filledCount + ' fields ✓');
-        console.log('[OPP v55] Setup mapping saved:', tmpl.filledCount, 'fields');
-      }
-    };
-    reader.readAsDataURL(file);
-  }
-
-  if (oppMappingZone && oppMappingInput) {
-    oppMappingZone.addEventListener('dragover', e => {
-      e.preventDefault(); oppMappingZone.classList.add('drag-over');
-    });
-    oppMappingZone.addEventListener('dragleave', () =>
-      oppMappingZone.classList.remove('drag-over'));
-    oppMappingZone.addEventListener('drop', e => {
-      e.preventDefault(); oppMappingZone.classList.remove('drag-over');
-      if (e.dataTransfer.files[0]) handleOppMappingFile(e.dataTransfer.files[0]);
-    });
-    oppMappingInput.addEventListener('change', () => {
-      if (oppMappingInput.files[0]) handleOppMappingFile(oppMappingInput.files[0]);
-    });
-  }
-
   continueBtn.addEventListener('click', () => {
-    try {
-      // Parse the mapping.xlsx using ingestion engine
-      state.parsedMapping = Ingestion.readMappingFile(state.mappingFileBuffer);
-      buildMappingReview(state.storeName, state.parsedMapping);
-      showScreen('screen-mapping-review');
-    } catch(err) {
-      showError('Could not read the mapping file. Make sure it\'s the StoreIntel Column Mapping Template.\n\n' + err.message);
-    }
+    if (!state.storeName) return;
+    try { localStorage.setItem(STORE_KEY, state.storeName); } catch(e) {}
+    const saved = loadFromStorage();
+    loadHomeScreen(state.storeName, saved ? saved.mappingData : null);
+    showScreen('screen-home');
   });
 }
 
@@ -503,7 +464,7 @@ function _buildOppMappingReview() {
 }
 
 function initMappingReviewScreen() {
-  document.getElementById('btn-review-back').addEventListener('click', () => showScreen('screen-setup'));
+  document.getElementById('btn-review-back').addEventListener('click', () => showScreen('screen-home'));
 
   document.getElementById('btn-review-confirm').addEventListener('click', () => {
     const saved = loadFromStorage();
@@ -537,14 +498,26 @@ function loadHomeScreen(storeName, mappingData) {
 
   const LABELS    = Ingestion.FIELD_LABELS;
   const MANDATORY = Ingestion.MANDATORY_FIELDS;
-  const mapping   = mappingData.mapping;
+  const mapping   = (mappingData && mappingData.mapping) || {};
 
-  // Status
-  const missing = MANDATORY.filter(f => !mapping[f]);
-  document.getElementById('home-mapping-status').textContent =
-    missing.length === 0
-      ? `${mappingData.filledCount} columns mapped`
-      : `⚠ ${missing.length} required fields missing`;
+  // Sales card — mapping row
+  const statusEl  = document.getElementById('home-mapping-status');
+  const viewBtn   = document.getElementById('btn-toggle-mapping');
+  const changeTxt = document.getElementById('sales-map-change-text');
+  if (!mappingData) {
+    statusEl.textContent = 'Mapping file needed for sales';
+    statusEl.className   = 'rcard-map-text';
+    if (viewBtn) viewBtn.style.display = 'none';
+    if (changeTxt) changeTxt.textContent = 'Add';
+  } else {
+    const missing = MANDATORY.filter(f => !mapping[f]);
+    statusEl.textContent = missing.length === 0
+      ? `✓ Mapping saved · ${mappingData.filledCount} columns`
+      : `⚠ Mapping missing ${missing.length} required field${missing.length > 1 ? 's' : ''}`;
+    statusEl.className   = 'rcard-map-text ' + (missing.length === 0 ? 'ok' : 'need');
+    if (viewBtn) viewBtn.style.display = '';
+    if (changeTxt) changeTxt.textContent = 'Change';
+  }
 
   // Mapping summary rows (collapsible)
   const summaryRows = document.getElementById('mapping-summary-rows');
@@ -558,6 +531,73 @@ function loadHomeScreen(storeName, mappingData) {
         <span class="mcol ${found ? '' : 'missing'}">${col || '—'}</span>
       </div>`;
   }).join('');
+
+  updateOppMapRow();
+  refreshHomeState();
+}
+
+// v64: Opportunity card — mapping row text
+function updateOppMapRow() {
+  const el  = document.getElementById('opp-mapping-label');
+  const txt = document.getElementById('opp-map-change-text');
+  if (!el) return;
+  let count = 0;
+  const saved = localStorage.getItem('si_opp_mapping_b64');
+  if (saved && typeof parseOppMappingTemplate === 'function') {
+    try { count = parseOppMappingTemplate(saved).filledCount || 0; } catch(e) { count = 0; }
+  }
+  if (count > 0) {
+    el.textContent = `✓ Mapping saved · ${count} fields`;
+    el.className   = 'rcard-map-text ok';
+    if (txt) txt.textContent = 'Change';
+  } else {
+    el.textContent = 'No mapping file — columns will be auto-detected';
+    el.className   = 'rcard-map-text';
+    if (txt) txt.textContent = 'Add';
+  }
+}
+
+// v64: single source of truth for chips, Generate button label + hint
+function refreshHomeState() {
+  const saved      = loadFromStorage();
+  const salesMapOk = hasSalesMapping(saved && saved.mappingData);
+  const posFile    = !!state.posFileBuffer;
+  const oppFile    = !!_oppFileBuffer;
+  const posReady   = posFile && salesMapOk;
+
+  const setChip = (id, text, cls) => {
+    const c = document.getElementById(id);
+    if (!c) return;
+    c.textContent = text;
+    c.className   = 'rcard-chip' + (cls ? ' ' + cls : '');
+  };
+  if (!posFile)        setChip('sales-chip', 'Not added', '');
+  else if (posReady)   setChip('sales-chip', '✓ Ready', 'ready');
+  else                 setChip('sales-chip', 'Needs mapping', 'warn');
+  setChip('opp-chip', oppFile ? '✓ Ready' : 'Not added', oppFile ? 'ready' : '');
+
+  const genBtn = document.getElementById('btn-generate');
+  if (genBtn) {
+    genBtn.disabled = !(posReady || oppFile);
+    genBtn.textContent =
+      posReady && oppFile ? 'Generate Both Reports' :
+      posReady            ? 'Generate Sales Report' :
+      oppFile             ? 'Generate Opportunity Report' :
+                            'Generate Report';
+  }
+
+  const hint = document.getElementById('generate-hint');
+  if (hint) {
+    if (posFile && !salesMapOk) {
+      hint.textContent = 'Your sales file needs the sales mapping file first — tap “' +
+        (saved && saved.mappingData ? 'Change' : 'Add') + '” on the Sales card.' +
+        (oppFile ? ' The Opportunity report will still be generated.' : '');
+      hint.classList.remove('hidden');
+    } else {
+      hint.textContent = '';
+      hint.classList.add('hidden');
+    }
+  }
 }
 
 function initHomeScreen() {
@@ -580,15 +620,74 @@ function initHomeScreen() {
     const ext = file.name.split('.').pop().toLowerCase();
     if (!['xlsx','xls','csv'].includes(ext)) { showToast('Pick a .xlsx or .csv file'); return; }
     state.posFileName = file.name;
-    posNameEl.textContent = file.name.length > 35
-      ? file.name.substring(0, 32) + '...'
-      : file.name;
+    posNameEl.textContent = '📄 ' + file.name;
     posNameEl.classList.remove('hidden');
     readFileAsArrayBuffer(file).then(buf => {
       state.posFileBuffer = buf;
-      genBtn.disabled = false;
+      refreshHomeState();
     }).catch(() => showToast('Could not read file'));
   }
+
+  // ── v64: Sales mapping — add/change straight from the Sales card ──
+  const mapInput = document.getElementById('mapping-file-input');
+  mapInput.addEventListener('change', () => {
+    const file = mapInput.files[0];
+    mapInput.value = '';
+    if (!file) return;
+    if (!file.name.match(/\.(xlsx|xls)$/i)) { showToast('Please pick the mapping .xlsx file'); return; }
+    readFileAsArrayBuffer(file).then(buf => {
+      const saved = loadFromStorage();
+      state.storeName         = (saved && saved.storeName) || state.storeName;
+      state.mappingFileBuffer = buf;
+      state.mappingFileName   = file.name;
+      try {
+        state.parsedMapping = Ingestion.readMappingFile(buf);
+        buildMappingReview(state.storeName, state.parsedMapping);
+        showScreen('screen-mapping-review');
+      } catch(err) {
+        showToast('Could not read that mapping file — is it the StoreIntel Column Mapping Template?');
+      }
+    }).catch(() => showToast('Could not read that file'));
+  });
+
+  // ── v64: Opportunity data file — same upload-zone pattern as sales ──
+  const oppZone  = document.getElementById('opp-upload-zone');
+  const oppInput = document.getElementById('opp-file-input');
+  oppZone.addEventListener('dragover',  e => { e.preventDefault(); oppZone.classList.add('drag-over'); });
+  oppZone.addEventListener('dragleave', ()  => oppZone.classList.remove('drag-over'));
+  oppZone.addEventListener('drop', e => {
+    e.preventDefault(); oppZone.classList.remove('drag-over');
+    if (e.dataTransfer.files[0]) _oppStoreFile(e.dataTransfer.files[0]);
+  });
+  oppInput.addEventListener('change', () => {
+    if (oppInput.files[0]) _oppStoreFile(oppInput.files[0]);
+  });
+
+  // ── v64: Opportunity mapping — add/change from the Opportunity card ──
+  const oppMapInput = document.getElementById('opp-mapping-file-input');
+  oppMapInput.addEventListener('change', () => {
+    const file = oppMapInput.files[0];
+    oppMapInput.value = '';
+    if (!file) return;
+    if (!file.name.match(/\.(xlsx|xls)$/i)) { showToast('Please pick the Opportunity mapping .xlsx file'); return; }
+    const reader = new FileReader();
+    reader.onload = e => {
+      const base64 = e.target.result.split(',')[1];
+      let count = 0;
+      try { count = parseOppMappingTemplate(base64).filledCount || 0; } catch(err) { count = 0; }
+      if (count > 0) {
+        localStorage.setItem('si_opp_mapping_b64', base64);
+        showToast('Opportunity mapping saved — ' + count + ' fields ✓');
+      } else {
+        // Never save a template that reads as 0 fields — it would silently
+        // override auto-detection and produce an empty report.
+        showToast('⚠ No columns found in that template — auto-detect will be used');
+      }
+      console.log('[OPP v64] Mapping upload:', file.name, count, 'fields');
+      updateOppMapRow();
+    };
+    reader.readAsDataURL(file);
+  });
 
   genBtn.addEventListener('click', startGenerate);
 
@@ -596,34 +695,15 @@ function initHomeScreen() {
   document.getElementById('btn-toggle-mapping')?.addEventListener('click', function() {
     const rows = document.getElementById('mapping-summary-rows');
     rows.classList.toggle('hidden');
-    this.textContent = rows.classList.contains('hidden')
-      ? 'View column mapping ▾' : 'Hide column mapping ▴';
-  });
-
-  // Update mapping — re-run setup with store name pre-filled
-  document.getElementById('btn-update-mapping').addEventListener('click', () => {
-    const saved = loadFromStorage();
-    // Pre-fill store name so owner doesn't retype it
-    const storeInput = document.getElementById('setup-store-name');
-    if (storeInput && saved?.storeName) storeInput.value = saved.storeName;
-    state.storeName        = saved?.storeName || '';
-    state.mappingFileBuffer = null;
-    state.mappingFileName   = '';
-    // Reset mapping file name display
-    const nameEl = document.getElementById('mapping-file-name');
-    if (nameEl) { nameEl.textContent = ''; nameEl.classList.add('hidden'); }
-    document.getElementById('btn-setup-continue').disabled = !state.storeName;
-    showScreen('screen-setup');
-    showToast('Upload a new mapping file to update');
+    this.textContent = rows.classList.contains('hidden') ? 'View' : 'Hide';
   });
 
   // Reset store → go back to setup (full reset)
   document.getElementById('btn-reset-store').addEventListener('click', () => {
-    if (confirm('Change store? This clears the store name and mapping.')) {
+    if (confirm('Change store? This clears the store name and both mapping files.')) {
       clearStorage();
-      state.storeName     = '';
-      state.posFileBuffer = null;
-      state.posFileName   = '';
+      _clearHomeFiles();
+      state.storeName = '';
       const storeInput = document.getElementById('setup-store-name');
       if (storeInput) storeInput.value = '';
       document.getElementById('btn-setup-continue').disabled = true;
@@ -633,23 +713,14 @@ function initHomeScreen() {
 
   // New report button on report screen
   document.getElementById('btn-new-report')?.addEventListener('click', () => {
-    state.posFileBuffer = null;
-    state.posFileName   = '';
-    _oppFileBuffer      = null;   // v55: clear NP file too
-
-    // Reset file input so same file can be re-picked
-    posInput.value = '';
-    posNameEl.textContent = '';
-    posNameEl.classList.add('hidden');
-    genBtn.disabled = true;
-
-    // Reset Opportunity section UI
-    _oppResetUI();
+    _clearHomeFiles();
 
     // Clear old report sections and reset to summary tab
     Renderer.switchTab('tab-summary');
     document.getElementById('kpi-zone').innerHTML = '';
     document.getElementById('report-badge').innerHTML = '';
+    document.getElementById('report-store').textContent = '';
+    document.getElementById('report-period').textContent = '';
     ['tab-insights','tab-category-content','tab-staff-content',
      'tab-discount-content','tab-customers-content','tab-action-content',
      'tab-trends-content']
@@ -659,9 +730,6 @@ function initHomeScreen() {
     const filterMount = document.getElementById('siFilterBarMount');
     if (filterMount) filterMount.innerHTML = '';
 
-    // v57: opp-report-container no longer used by renderOppReportPWA —
-    // opp tabs/panels are removed via _oppResetUI() above instead.
-
     // v48: go to drawer if saved reports exist, else home
     const savedForNew = loadFromStorage();
     if (savedForNew) {
@@ -669,50 +737,27 @@ function initHomeScreen() {
       showScreen('screen-home');
       initDrawerScreen(savedForNew.storeName, savedForNew.mappingData);
     } else {
-      showScreen('screen-home');
+      showScreen('screen-setup');
     }
   });
 }
 
+// v64: forget both picked data files (mappings stay saved)
+function _clearHomeFiles() {
+  state.posFileBuffer = null;
+  state.posFileName   = '';
+  _oppFileBuffer      = null;
+  const posInput  = document.getElementById('pos-file-input');
+  const posNameEl = document.getElementById('pos-file-name');
+  if (posInput)  posInput.value = '';
+  if (posNameEl) { posNameEl.textContent = ''; posNameEl.classList.add('hidden'); }
+  _oppResetUI();
+  refreshHomeState();
+}
+
 // ══════════════════════════════════════════════════════════════════
-// OPPORTUNITY REGISTER — upfront upload handlers (v55)
+// OPPORTUNITY REGISTER — data file handlers (v64: card-based)
 // ══════════════════════════════════════════════════════════════════
-
-function oppExpandSection() {
-  const expanded = document.getElementById('opp-expanded');
-  const btn      = document.getElementById('opp-expand-btn');
-  if (!expanded || !btn) return;
-  const isOpen = expanded.style.display !== 'none';
-  expanded.style.display = isOpen ? 'none' : 'block';
-  if (isOpen) {
-    btn.textContent       = '+ Step 2 — Upload Opportunity Register (optional)';
-    btn.style.background  = 'rgba(26,122,122,0.12)';
-    btn.style.color       = 'rgba(74,191,191,0.9)';
-    btn.style.borderStyle = 'dashed';
-    btn.style.borderColor = 'rgba(74,191,191,0.45)';
-  } else {
-    btn.textContent       = '− Opportunity Register (tap to collapse)';
-    btn.style.background  = 'rgba(26,122,122,0.3)';
-    btn.style.color       = '#fff';
-    btn.style.borderStyle = 'solid';
-    btn.style.borderColor = 'var(--teal,#1A7A7A)';
-    if (typeof _oppValidateSavedMapping === 'function') _oppValidateSavedMapping();
-    if (typeof _oppUpdateMappingLabel   === 'function') _oppUpdateMappingLabel();
-  }
-}
-
-function oppHandleDropUpfront(e) {
-  e.preventDefault();
-  const dz = document.getElementById('opp-drop-zone');
-  if (dz) dz.style.background = '#e6f4f4';
-  const file = e.dataTransfer.files[0];
-  if (file) _oppStoreFile(file);
-}
-
-function oppSelectFileUpfront(input) {
-  const file = input.files[0];
-  if (file) _oppStoreFile(file);
-}
 
 function _oppStoreFile(file) {
   const ext = file.name.split('.').pop().toLowerCase();
@@ -722,46 +767,20 @@ function _oppStoreFile(file) {
   }
   readFileAsArrayBuffer(file).then(buf => {
     _oppFileBuffer = buf;
-    // Update UI
-    const dropLbl = document.getElementById('opp-drop-label');
-    const selDiv  = document.getElementById('opp-file-selected');
-    const btn     = document.getElementById('opp-expand-btn');
-    if (dropLbl) dropLbl.textContent = `📄 ${file.name}`;
-    if (selDiv) {
-      selDiv.style.display = 'block';
-      selDiv.textContent   = `✅ ${file.name} — Opportunity Report will be generated`;
-    }
-    if (btn && !btn.textContent.includes('collapse')) {
-      btn.textContent = `✅ Opportunity Register: ${file.name}`;
-      btn.style.background  = '#1A7A7A';
-      btn.style.color       = '#fff';
-      btn.style.borderStyle = 'solid';
-    }
-    console.log('[OPP v55] NP file ready:', file.name);
+    const nameEl = document.getElementById('opp-file-name');
+    if (nameEl) { nameEl.textContent = '📄 ' + file.name; nameEl.classList.remove('hidden'); }
+    console.log('[OPP v64] NP file ready:', file.name);
+    refreshHomeState();
   }).catch(() => showToast('Could not read the NP file'));
 }
 
 function _oppResetUI() {
-  // Reset Opportunity section to default collapsed state
-  const expanded  = document.getElementById('opp-expanded');
-  const btn       = document.getElementById('opp-expand-btn');
-  const dropLbl   = document.getElementById('opp-drop-label');
-  const selDiv    = document.getElementById('opp-file-selected');
-  const fileInp   = document.getElementById('opp-file-input');
-  if (expanded) expanded.style.display = 'none';
-  if (btn) {
-    btn.textContent       = '+ Step 2 — Upload Opportunity Register (optional)';
-    btn.style.background  = 'rgba(26,122,122,0.18)';
-    btn.style.color       = '#4ABFBF';
-    btn.style.borderStyle = 'dashed';
-    btn.style.borderColor = 'rgba(74,191,191,0.45)';
-  }
-  if (dropLbl)  dropLbl.textContent = 'Tap to upload NP Register (Excel)';
-  if (selDiv)   { selDiv.classList.add('hidden'); selDiv.textContent = ''; }
-  if (fileInp)  fileInp.value = '';
-  // Remove old opp tabs from tab bar and panels
+  const nameEl  = document.getElementById('opp-file-name');
+  const fileInp = document.getElementById('opp-file-input');
+  if (nameEl)  { nameEl.textContent = ''; nameEl.classList.add('hidden'); }
+  if (fileInp) fileInp.value = '';
+  // Remove old opp tabs from tab bar and panels; hide toggle
   document.querySelectorAll('[data-report="opp"]').forEach(el => el.remove());
-  // Hide toggle bar and reset to POS view
   _oppHideToggleBar();
 }
 
@@ -798,11 +817,15 @@ function _applyReportView(view) {
       toggleBtn.style.background  = 'rgba(201,151,58,0.15)';
       toggleBtn.style.borderColor = 'rgba(201,151,58,0.4)';
     }
-    // Restore active POS tab
-    const activePos = document.querySelector('.tab-btn.active:not([data-report])');
-    if (!activePos) {
-      const firstPosBtn = document.querySelector('.tab-btn:not([data-report])');
-      if (firstPosBtn) firstPosBtn.click();
+    // Restore active POS tab.
+    // v64 FIX (pre-existing since v56): switching Opp → Sales left a blank
+    // screen. The Opp branch removes .active from every POS panel, but this
+    // branch only re-activated a tab when no POS *button* was active — and
+    // the button still was. Now always re-activate the remembered tab.
+    const posBtn = document.querySelector('.tab-btn.active:not([data-report])')
+                || document.querySelector('.tab-btn:not([data-report])');
+    if (posBtn && window.Renderer && typeof Renderer.switchTab === 'function') {
+      Renderer.switchTab(posBtn.getAttribute('data-tab'));
     }
   } else {
     // Show Opp tabs, hide POS tabs
@@ -878,103 +901,147 @@ function _oppHideToggleBar() {
 // GENERATE REPORT
 // ══════════════════════════════════════════════════════════════════
 async function startGenerate() {
-  if (!state.posFileBuffer) return;
+  // v64: EITHER file (or both) can generate. Previously this returned
+  // immediately without a sales file, so the Opportunity report could
+  // never be produced on its own.
   const saved = loadFromStorage();
-  if (!saved) { showError('No mapping found. Please set up your store first.'); return; }
+  if (!saved) { showError('Please enter your store name first.'); return; }
+
+  const wantPos = !!state.posFileBuffer && hasSalesMapping(saved.mappingData);
+  const wantOpp = !!_oppFileBuffer;
+  if (!wantPos && !wantOpp) return;
 
   showScreen('screen-processing');
-  setStep('Reading POS file…', 15);
   document.getElementById('processing-store').textContent = saved.storeName;
 
-  try {
-    await delay(150);
-    setStep('Applying column mapping…', 35);
+  // Clear any previous Opportunity tabs + toggle before building fresh
+  document.querySelectorAll('[data-report="opp"]').forEach(el => el.remove());
+  _oppHideToggleBar();
 
-    const result = Ingestion.ingest(
-      state.posFileBuffer,
-      saved.storeName,
-      Ingestion.JEWELLERY_CONFIG,
-      saved.mappingData.mapping
-    );
+  let pos = null;      // { result, analysisResults, period, range }
+  let opp = null;      // { oppResults, validation, range }
+  const problems = [];
 
-    setStep(`${result.rawRowCount} rows found — calculating…`, 60);
-    await delay(200);
-
-    // Run full analysis
-    setStep('Running analysis…', 72);
-    const analysisResults = Analysis.runAll(result.rows, Ingestion.JEWELLERY_CONFIG, saved.mappingData.mapping);
-
-    setStep('Building report…', 88);
-    await delay(150);
-
-    // Period string
-    const allDates = result.rows.map(r => r.transaction_date_str).filter(Boolean).sort();
-    const period   = allDates.length
-      ? fmtDate(allDates[0]) + ' – ' + fmtDate(allDates[allDates.length - 1])
-      : 'Unknown period';
-
-    // Show screen FIRST so DOM is active, then render into it
-    setStep('Done ✓', 100);
-    await delay(100);
-    showScreen('screen-report');
-    await delay(50);
-
-    Renderer.render(analysisResults, saved.storeName, period, result.confidence);
-
-    // v40: initialise date filter
-    DateFilter.init(result.rows, saved);
-
-    // v45: auto-save report to IndexedDB
-    idbSaveReport(saved.storeName, state.posFileName, result.rows)
-      .then(ok => {
-        if (ok) showToast('Report saved ✓');
-        else showToast('⚠ Report not saved (storage full?)');
-      })
-      .catch(e => { showToast('⚠ Save failed: ' + (e && e.message || e)); });
-
-    // ── v57: Opportunity Report pipeline ────────────────────────
-    // FIX: removed dead `document.getElementById('opp-report-container')`
-    // gate. renderOppReportPWA() writes directly to .tab-bar/.tab-panels
-    // and never used that container — the check was always false,
-    // silently blocking this entire block on every run.
-    if (_oppFileBuffer && typeof ingestOpportunity === 'function') {
-      try {
-        const sector = 'jewellery';
-        const { cleanRows, validation, storeName: oppStore }
-          = ingestOpportunity(_oppFileBuffer, sector);
-
-        if (cleanRows && cleanRows.length > 0) {
-          const oppResults  = runAll(cleanRows, validation, sector);
-          const genDate     = new Date().toLocaleDateString('en-IN',
-            { day: '2-digit', month: 'short', year: 'numeric' });
-          const displayName = oppStore || saved.storeName || 'Store';
-
-          if (typeof oppInjectCSS === 'function') oppInjectCSS();
-          renderOppReportPWA(oppResults, displayName);
-          _oppShowToggleBar();
-          showToast('Opportunity Report ready — tap toggle above to view');
-          console.log('[OPP v57] Rendered:', oppResults.overview.total_footfalls, 'records');
-        } else {
-          showToast('⚠ Opportunity file: no readable records found');
-        }
-      } catch(oppErr) {
-        console.error('[OPP v57] Error:', oppErr.message || oppErr);
-        showToast('⚠ Opp error: ' + (oppErr.message || 'unknown'));
-      }
-    } else if (_oppFileBuffer) {
-      // Engine not loaded yet — wait and retry once
-      setTimeout(() => {
-        if (typeof ingestOpportunity === 'function') {
-          const ev = new Event('opp-retry');
-          document.dispatchEvent(ev);
-        }
-      }, 1000);
+  // ── Phase 1a: Sales (POS) ─────────────────────────────────────
+  if (wantPos) {
+    try {
+      setStep('Reading sales file…', 15);
+      await delay(150);
+      setStep('Applying column mapping…', 30);
+      const result = Ingestion.ingest(
+        state.posFileBuffer,
+        saved.storeName,
+        Ingestion.JEWELLERY_CONFIG,
+        saved.mappingData.mapping
+      );
+      setStep(`${result.rawRowCount} sales rows found — calculating…`, 45);
+      await delay(150);
+      const analysisResults = Analysis.runAll(result.rows, Ingestion.JEWELLERY_CONFIG, saved.mappingData.mapping);
+      const allDates = result.rows.map(r => r.transaction_date_str).filter(Boolean).sort();
+      const period   = allDates.length
+        ? fmtDate(allDates[0]) + ' – ' + fmtDate(allDates[allDates.length - 1])
+        : 'Unknown period';
+      pos = { result, analysisResults, period,
+              range: allDates.length ? [allDates[0], allDates[allDates.length - 1]] : null };
+    } catch(err) {
+      console.error('[POS v64]', err);
+      problems.push('Sales file: ' + (err.message || 'could not be read'));
     }
-    // ── END Opportunity Report ───────────────────────────────────
+  }
 
-  } catch(err) {
-    console.error(err);
-    showError(err.message || 'Could not process your POS file. Check the file is correct.');
+  // ── Phase 1b: Opportunity (NP register) ───────────────────────
+  if (wantOpp) {
+    try {
+      setStep('Reading NP register…', wantPos ? 65 : 30);
+      await delay(100);
+      if (typeof ingestOpportunity !== 'function' || typeof runAll !== 'function') {
+        throw new Error('Opportunity engine not loaded — refresh the app and try again');
+      }
+      const sector = 'jewellery';
+      const { cleanRows, validation } = ingestOpportunity(_oppFileBuffer, sector);
+      if (!cleanRows || cleanRows.length === 0) {
+        throw new Error('no readable records found. Check the NP file has Date, Salesperson, Reason, Category and Value columns');
+      }
+      setStep(`${cleanRows.length} NP visits found — analysing…`, wantPos ? 80 : 65);
+      await delay(100);
+      const oppResults = runAll(cleanRows, validation, sector);
+      opp = { oppResults, validation,
+              range: validation.date_min ? [validation.date_min, validation.date_max] : null };
+    } catch(err) {
+      console.error('[OPP v64]', err);
+      problems.push('NP register: ' + (err.message || 'could not be read'));
+    }
+  }
+
+  // Nothing worked → error screen with every reason
+  if (!pos && !opp) {
+    showError(problems.join('\n\n') || 'Could not process your files.');
+    return;
+  }
+
+  // ── Phase 2: render ───────────────────────────────────────────
+  setStep('Building report…', 92);
+  await delay(100);
+  setStep('Done ✓', 100);
+  await delay(80);
+  showScreen('screen-report');   // show FIRST so DOM is active, then render
+  await delay(50);
+
+  const filterMount = document.getElementById('siFilterBarMount');
+
+  if (pos) {
+    Renderer.render(pos.analysisResults, saved.storeName, pos.period, pos.result.confidence);
+    DateFilter.init(pos.result.rows, saved);
+    idbSaveReport(saved.storeName, state.posFileName, pos.result.rows)
+      .then(ok => { if (!ok) showToast('⚠ Report not saved (storage full?)'); })
+      .catch(e => { showToast('⚠ Save failed: ' + (e && e.message || e)); });
+  } else {
+    // Opportunity only: header comes from the NP data, no sales filter bar
+    if (filterMount) filterMount.innerHTML = '';
+    document.getElementById('report-store').textContent  = saved.storeName;
+    document.getElementById('report-period').textContent = opp.validation.period_label || '';
+    document.getElementById('report-badge').innerHTML =
+      `<span style="color:#4ABFBF;font-size:11px">📋 Opportunity Report · ${opp.validation.total_records} visits</span>`;
+  }
+
+  if (opp) {
+    if (typeof oppInjectCSS === 'function') oppInjectCSS();
+    renderOppReportPWA(opp.oppResults, saved.storeName);
+    console.log('[OPP v64] Rendered:', opp.oppResults.overview.total_footfalls, 'records');
+  }
+
+  // View mode
+  const toggleBtn = document.getElementById('view-toggle-btn');
+  if (pos && opp) {
+    _oppShowToggleBar();                       // both → toggle, opens on Sales
+    showToast('Both reports ready — tap 📊 Sales at the top to switch');
+  } else if (opp) {
+    if (toggleBtn) toggleBtn.style.display = 'none';
+    _currentView = 'opp';
+    _applyReportView('opp');                   // Opportunity only
+  } else {
+    if (toggleBtn) toggleBtn.style.display = 'none';
+    _currentView = 'pos';
+    _applyReportView('pos');                   // Sales only
+  }
+
+  // Period check — only when both reports exist
+  const badge = document.getElementById('report-badge');
+  if (pos && opp && pos.range && opp.range) {
+    const ym = d => d.slice(0, 7);
+    const same = ym(pos.range[0]) === ym(opp.range[0]) && ym(pos.range[1]) === ym(opp.range[1]);
+    if (!same && badge) {
+      const fmtR = r => fmtDate(r[0]) + ' – ' + fmtDate(r[1]);
+      badge.insertAdjacentHTML('beforeend',
+        `<div class="rpt-note">⚠ Different periods — Sales: ${fmtR(pos.range)} · Opportunity: ${fmtR(opp.range)}</div>`);
+    }
+  }
+
+  // One file failed but the other worked → say so, don't hide it
+  if (problems.length) {
+    if (badge) badge.insertAdjacentHTML('beforeend',
+      `<div class="rpt-note">⚠ ${problems.join(' · ')}</div>`);
+    showToast('⚠ ' + problems[0]);
   }
 }
 
@@ -1189,6 +1256,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   document.getElementById('btn-drawer-change-store')?.addEventListener('click', () => {
     clearStorage();
+    _clearHomeFiles();
     state.storeName = '';
     const storeInput = document.getElementById('setup-store-name');
     if (storeInput) storeInput.value = '';
@@ -1241,6 +1309,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const saved = loadFromStorage();
     showScreen(saved ? 'screen-home' : 'screen-setup');
   });
+
+  // v64: drop a saved Opportunity mapping that reads as 0 fields
+  if (typeof _oppValidateSavedMapping === 'function') _oppValidateSavedMapping();
 
   // Decide first screen
   const saved = loadFromStorage();
@@ -1339,6 +1410,11 @@ async function initDrawerScreen(storeName, mappingData) {
 async function loadSavedReport(id) {
   const saved = loadFromStorage();
   if (!saved) return;
+  if (!hasSalesMapping(saved.mappingData)) {
+    showToast('Add your sales mapping file to reopen saved sales reports');
+    showScreen('screen-home');
+    return;
+  }
 
   // Find the report in IDB
   const reports = await idbGetReports(saved.storeName);

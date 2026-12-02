@@ -1938,3 +1938,55 @@ body[data-report-view="opp"] .rpt-header {
   border-color: var(--teal);
   color: #fff;
 }
+
+/* ══════════════════════════════════════════════════════════════
+   v64 — ONE-PAGE UPLOAD: two report cards (Sales + Opportunity)
+   Either card alone can generate a report; both = toggle view.
+   ══════════════════════════════════════════════════════════════ */
+.rcard {
+  background: var(--navy-mid); border-radius: var(--radius);
+  padding: 14px; margin-bottom: 14px;
+  border-left: 4px solid var(--amber);
+}
+.rcard-opp { border-left-color: #4ABFBF; }
+.rcard-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.rcard-icon { font-size: 22px; flex-shrink: 0; }
+.rcard-titles { flex: 1; min-width: 0; }
+.rcard-title { font-size: 15px; font-weight: 700; color: var(--white); }
+.rcard-sub   { font-size: 12px; color: var(--grey); }
+.rcard-chip {
+  font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 12px;
+  background: var(--navy-light); color: var(--grey); white-space: nowrap;
+}
+.rcard-chip.ready { background: rgba(110,232,168,0.15); color: #6de8a8; }
+.rcard-chip.warn  { background: rgba(232,160,64,0.18);  color: #f0b45a; }
+.rcard-map {
+  display: flex; align-items: center; gap: 10px;
+  background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 8px; padding: 8px 10px; margin-bottom: 10px;
+}
+.rcard-map-text {
+  flex: 1; min-width: 0; font-size: 12px; color: var(--grey); line-height: 1.4;
+  white-space: normal; word-break: break-word;
+}
+.rcard-map-text.ok   { color: #6de8a8; }
+.rcard-map-text.need { color: #f0b45a; }
+.rcard-link {
+  background: none; border: none; padding: 2px 0; cursor: pointer;
+  font-family: inherit; font-size: 12px; font-weight: 700;
+  color: var(--amber); white-space: nowrap;
+}
+.rcard-opp .rcard-link { color: #4ABFBF; }
+.rcard .upload-zone { padding: 20px 16px; margin-bottom: 0; }
+.rcard-opp .upload-zone { border-color: rgba(74,191,191,0.45); }
+.rcard-opp .upload-zone:hover, .rcard-opp .upload-zone.drag-over { border-color: #4ABFBF; }
+.rcard-opp .file-name { color: #4ABFBF; }
+.rcard .mapping-summary-rows { margin: -2px 0 10px; }
+.rcard-warn {
+  font-size: 12px; line-height: 1.5; color: #f0b45a;
+  background: rgba(232,160,64,0.1); border: 1px solid rgba(232,160,64,0.3);
+  border-radius: 8px; padding: 9px 12px; margin: 0 0 4px;
+}
+.rpt-note {
+  font-size: 11px; line-height: 1.5; color: #f0b45a; margin-top: 4px;
+}

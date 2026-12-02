@@ -1,0 +1,17 @@
+StoreIntel PWA v66 — Deploy steps (GitHub repo sada0212/storeintel)
+v66 = v64 (one-page upload) + Opportunity accuracy fixes.
+v65's "Today" section is NOT included (owner decision 2026-12-02).
+Supersedes v64 and v65 — deploy this one only.
+
+REPLACE in repo root (overwrite): index.html, app.js, style.css, sw.js
+ADD to engine/ (new files; old versions can stay, they are unused):
+  engine/ingestion_opp_v1.3.js
+  engine/analysis_opp_v1.2.js
+  engine/renderer_opp_pwa_v1.5.js
+
+AFTER PUSH (phone):
+  1. Footer says v66.
+  2. NP register only → Opportunity report; Overview starts with O1 Summary.
+  3. Mia check: 182 visits · ₹4.20Cr · 40 Call Today.
+  4. Switch Opportunity → Sales and back (with both files): Sales not blank.
+ROLLBACK: revert the commit in GitHub.

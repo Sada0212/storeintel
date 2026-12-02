@@ -1,0 +1,3835 @@
+diff --git a/app.js b/app.js
+index 0572e44..8fcd410 100644
+--- a/app.js
++++ b/app.js
+@@ -1,7 +1,22 @@
+-/* StoreIntel PWA — app.js v61
+-   Two-phase flow:
+-   SETUP (once): store name → upload mapping.xlsx → review → save
+-   MONTHLY:      pick POS excel + optional NP file → generate report
++/* StoreIntel PWA — app.js v64
++   Flow (v64):
++   SETUP (once):  store name only
++   HOME (one page, every month): two cards —
++     📊 Sales Report        → sales mapping + sales file
++     📋 Opportunity Report  → NP mapping (optional) + NP register
++   Upload EITHER card or BOTH. Generate builds whatever was added:
++     sales only → sales report · NP only → Opportunity report ·
++     both → both + toggle (+ warning if the two periods differ).
++
++   v64 CHANGE FROM v61 (decision DEC-UPLOAD-v1.0, 2026-12-01):
++   - Removed the sales gates that blocked an NP-only report:
++       startGenerate() returned early without a sales file;
++       setup could not be finished without a sales mapping;
++       loadFromStorage() returned null without a sales mapping.
++   - All four uploads (2 mappings + 2 data files) moved onto one page.
++   - Sales and NP pipelines run independently: if one file fails, the
++     other report still renders and the failure is shown in the header.
++   - "Change store" now also clears both mapping files.
+ 
+    v61 CHANGE FROM v60:
+    The Mapping Review screen's Opportunity tab was hiding itself
+@@ -200,27 +215,46 @@ async function idbDeleteReport(id) {
+ }
+ 
+ function loadFromStorage() {
++  // v64: store name alone is a valid saved state — the sales mapping is
++  // now optional (needed only when a sales file is uploaded). Previously
++  // this returned null without a sales mapping, which forced every user
++  // through the sales setup before the Opportunity report was reachable.
+   try {
+     const name    = localStorage.getItem(STORE_KEY);
++    if (!name) return null;
+     const mapping = localStorage.getItem(MAPPING_KEY);
+     const b64     = localStorage.getItem(MAPPING_B64KEY);
+-    if (name && mapping) {
+-      // Always re-parse mapping from raw file if available — picks up any new field aliases
+-      if (b64) {
+-        try {
+-          const buf = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
+-          const fresh = Ingestion.readMappingFile(buf);
+-          return { storeName: name, mappingData: fresh, mappingB64: b64 };
+-        } catch(e) { /* fall through to saved mapping */ }
+-      }
+-      return { storeName: name, mappingData: JSON.parse(mapping) };
++    let mappingData = null;
++    // Always re-parse mapping from raw file if available — picks up any new field aliases
++    if (b64) {
++      try {
++        const buf = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
++        mappingData = Ingestion.readMappingFile(buf);
++      } catch(e) { /* fall through to saved mapping */ }
++    }
++    if (!mappingData && mapping) {
++      try { mappingData = JSON.parse(mapping); } catch(e) {}
+     }
++    return { storeName: name, mappingData, mappingB64: b64 };
+   } catch(e) {}
+   return null;
+ }
+ 
++// v64: true only when a sales mapping exists AND has every required field
++function hasSalesMapping(mappingData) {
++  if (!mappingData || !mappingData.mapping) return false;
++  return Ingestion.MANDATORY_FIELDS.every(f => !!mappingData.mapping[f]);
++}
++
+ function clearStorage() {
+-  try { localStorage.removeItem(STORE_KEY); localStorage.removeItem(MAPPING_KEY); } catch(e) {}
++  // v64: also clears raw sales mapping + Opportunity mapping, so
++  // "Change store" really starts clean (v63 left both behind).
++  try {
++    localStorage.removeItem(STORE_KEY);
++    localStorage.removeItem(MAPPING_KEY);
++    localStorage.removeItem(MAPPING_B64KEY);
++    localStorage.removeItem('si_opp_mapping_b64');
++  } catch(e) {}
+ }
+ 
+ // ── SCREEN ROUTER ─────────────────────────────────────────────────
+@@ -265,95 +299,22 @@ window.addEventListener('offline', updateNetworkStatus);
+ // SETUP SCREEN — store name + mapping file
+ // ══════════════════════════════════════════════════════════════════
+ function initSetupScreen() {
+-  const storeInput    = document.getElementById('setup-store-name');
+-  const mappingZone   = document.getElementById('mapping-upload-zone');
+-  const mappingInput  = document.getElementById('mapping-file-input');
+-  const mappingNameEl = document.getElementById('mapping-file-name');
+-  const continueBtn   = document.getElementById('btn-setup-continue');
+-
+-  // Drag & drop
+-  mappingZone.addEventListener('dragover',  e => { e.preventDefault(); mappingZone.classList.add('drag-over'); });
+-  mappingZone.addEventListener('dragleave', ()  => mappingZone.classList.remove('drag-over'));
+-  mappingZone.addEventListener('drop', e => {
+-    e.preventDefault(); mappingZone.classList.remove('drag-over');
+-    if (e.dataTransfer.files[0]) handleMappingFile(e.dataTransfer.files[0]);
+-  });
+-  mappingInput.addEventListener('change', () => {
+-    if (mappingInput.files[0]) handleMappingFile(mappingInput.files[0]);
+-  });
++  // v64: setup is now ONLY the store name. All file uploads (both
++  // mappings, both data files) live together on the home screen.
++  const storeInput  = document.getElementById('setup-store-name');
++  const continueBtn = document.getElementById('btn-setup-continue');
+ 
+   storeInput.addEventListener('input', () => {
+     state.storeName = storeInput.value.trim();
+-    checkSetupReady();
++    continueBtn.disabled = !state.storeName;
+   });
+ 
+-  function handleMappingFile(file) {
+-    if (!file.name.match(/\.(xlsx|xls)$/i)) { showToast('Please pick the mapping .xlsx file'); return; }
+-    state.mappingFileName = file.name;
+-    mappingNameEl.textContent = file.name.length > 35
+-      ? file.name.substring(0, 32) + '...'
+-      : file.name;
+-    mappingNameEl.classList.remove('hidden');
+-    readFileAsArrayBuffer(file).then(buf => {
+-      state.mappingFileBuffer = buf;
+-      checkSetupReady();
+-    }).catch(() => showToast('Could not read that file'));
+-  }
+-
+-  function checkSetupReady() {
+-    continueBtn.disabled = !(state.storeName && state.mappingFileBuffer);
+-  }
+-
+-  // ── Opportunity mapping upload in setup (v55) ──────────────────
+-  const oppMappingZone  = document.getElementById('opp-mapping-upload-zone');
+-  const oppMappingInput = document.getElementById('opp-mapping-file-input');
+-  const oppMappingName  = document.getElementById('opp-mapping-file-name');
+-
+-  function handleOppMappingFile(file) {
+-    if (!file.name.match(/\.(xlsx|xls)$/i)) {
+-      showToast('Please pick the Opportunity mapping .xlsx file'); return;
+-    }
+-    const reader = new FileReader();
+-    reader.onload = function(e) {
+-      const base64 = e.target.result.split(',')[1];
+-      localStorage.setItem('si_opp_mapping_b64', base64);
+-      if (typeof parseOppMappingTemplate === 'function') {
+-        const tmpl = parseOppMappingTemplate(base64);
+-        if (oppMappingName) {
+-          oppMappingName.textContent = '✅ ' + file.name + ' (' + tmpl.filledCount + ' fields)';
+-          oppMappingName.classList.remove('hidden');
+-        }
+-        showToast('Opportunity mapping saved — ' + tmpl.filledCount + ' fields ✓');
+-        console.log('[OPP v55] Setup mapping saved:', tmpl.filledCount, 'fields');
+-      }
+-    };
+-    reader.readAsDataURL(file);
+-  }
+-
+-  if (oppMappingZone && oppMappingInput) {
+-    oppMappingZone.addEventListener('dragover', e => {
+-      e.preventDefault(); oppMappingZone.classList.add('drag-over');
+-    });
+-    oppMappingZone.addEventListener('dragleave', () =>
+-      oppMappingZone.classList.remove('drag-over'));
+-    oppMappingZone.addEventListener('drop', e => {
+-      e.preventDefault(); oppMappingZone.classList.remove('drag-over');
+-      if (e.dataTransfer.files[0]) handleOppMappingFile(e.dataTransfer.files[0]);
+-    });
+-    oppMappingInput.addEventListener('change', () => {
+-      if (oppMappingInput.files[0]) handleOppMappingFile(oppMappingInput.files[0]);
+-    });
+-  }
+-
+   continueBtn.addEventListener('click', () => {
+-    try {
+-      // Parse the mapping.xlsx using ingestion engine
+-      state.parsedMapping = Ingestion.readMappingFile(state.mappingFileBuffer);
+-      buildMappingReview(state.storeName, state.parsedMapping);
+-      showScreen('screen-mapping-review');
+-    } catch(err) {
+-      showError('Could not read the mapping file. Make sure it\'s the StoreIntel Column Mapping Template.\n\n' + err.message);
+-    }
++    if (!state.storeName) return;
++    try { localStorage.setItem(STORE_KEY, state.storeName); } catch(e) {}
++    const saved = loadFromStorage();
++    loadHomeScreen(state.storeName, saved ? saved.mappingData : null);
++    showScreen('screen-home');
+   });
+ }
+ 
+@@ -503,7 +464,7 @@ function _buildOppMappingReview() {
+ }
+ 
+ function initMappingReviewScreen() {
+-  document.getElementById('btn-review-back').addEventListener('click', () => showScreen('screen-setup'));
++  document.getElementById('btn-review-back').addEventListener('click', () => showScreen('screen-home'));
+ 
+   document.getElementById('btn-review-confirm').addEventListener('click', () => {
+     const saved = loadFromStorage();
+@@ -537,14 +498,26 @@ function loadHomeScreen(storeName, mappingData) {
+ 
+   const LABELS    = Ingestion.FIELD_LABELS;
+   const MANDATORY = Ingestion.MANDATORY_FIELDS;
+-  const mapping   = mappingData.mapping;
+-
+-  // Status
+-  const missing = MANDATORY.filter(f => !mapping[f]);
+-  document.getElementById('home-mapping-status').textContent =
+-    missing.length === 0
+-      ? `${mappingData.filledCount} columns mapped`
+-      : `⚠ ${missing.length} required fields missing`;
++  const mapping   = (mappingData && mappingData.mapping) || {};
++
++  // Sales card — mapping row
++  const statusEl  = document.getElementById('home-mapping-status');
++  const viewBtn   = document.getElementById('btn-toggle-mapping');
++  const changeTxt = document.getElementById('sales-map-change-text');
++  if (!mappingData) {
++    statusEl.textContent = 'Mapping file needed for sales';
++    statusEl.className   = 'rcard-map-text';
++    if (viewBtn) viewBtn.style.display = 'none';
++    if (changeTxt) changeTxt.textContent = 'Add';
++  } else {
++    const missing = MANDATORY.filter(f => !mapping[f]);
++    statusEl.textContent = missing.length === 0
++      ? `✓ Mapping saved · ${mappingData.filledCount} columns`
++      : `⚠ Mapping missing ${missing.length} required field${missing.length > 1 ? 's' : ''}`;
++    statusEl.className   = 'rcard-map-text ' + (missing.length === 0 ? 'ok' : 'need');
++    if (viewBtn) viewBtn.style.display = '';
++    if (changeTxt) changeTxt.textContent = 'Change';
++  }
+ 
+   // Mapping summary rows (collapsible)
+   const summaryRows = document.getElementById('mapping-summary-rows');
+@@ -558,6 +531,73 @@ function loadHomeScreen(storeName, mappingData) {
+         <span class="mcol ${found ? '' : 'missing'}">${col || '—'}</span>
+       </div>`;
+   }).join('');
++
++  updateOppMapRow();
++  refreshHomeState();
++}
++
++// v64: Opportunity card — mapping row text
++function updateOppMapRow() {
++  const el  = document.getElementById('opp-mapping-label');
++  const txt = document.getElementById('opp-map-change-text');
++  if (!el) return;
++  let count = 0;
++  const saved = localStorage.getItem('si_opp_mapping_b64');
++  if (saved && typeof parseOppMappingTemplate === 'function') {
++    try { count = parseOppMappingTemplate(saved).filledCount || 0; } catch(e) { count = 0; }
++  }
++  if (count > 0) {
++    el.textContent = `✓ Mapping saved · ${count} fields`;
++    el.className   = 'rcard-map-text ok';
++    if (txt) txt.textContent = 'Change';
++  } else {
++    el.textContent = 'No mapping file — columns will be auto-detected';
++    el.className   = 'rcard-map-text';
++    if (txt) txt.textContent = 'Add';
++  }
++}
++
++// v64: single source of truth for chips, Generate button label + hint
++function refreshHomeState() {
++  const saved      = loadFromStorage();
++  const salesMapOk = hasSalesMapping(saved && saved.mappingData);
++  const posFile    = !!state.posFileBuffer;
++  const oppFile    = !!_oppFileBuffer;
++  const posReady   = posFile && salesMapOk;
++
++  const setChip = (id, text, cls) => {
++    const c = document.getElementById(id);
++    if (!c) return;
++    c.textContent = text;
++    c.className   = 'rcard-chip' + (cls ? ' ' + cls : '');
++  };
++  if (!posFile)        setChip('sales-chip', 'Not added', '');
++  else if (posReady)   setChip('sales-chip', '✓ Ready', 'ready');
++  else                 setChip('sales-chip', 'Needs mapping', 'warn');
++  setChip('opp-chip', oppFile ? '✓ Ready' : 'Not added', oppFile ? 'ready' : '');
++
++  const genBtn = document.getElementById('btn-generate');
++  if (genBtn) {
++    genBtn.disabled = !(posReady || oppFile);
++    genBtn.textContent =
++      posReady && oppFile ? 'Generate Both Reports' :
++      posReady            ? 'Generate Sales Report' :
++      oppFile             ? 'Generate Opportunity Report' :
++                            'Generate Report';
++  }
++
++  const hint = document.getElementById('generate-hint');
++  if (hint) {
++    if (posFile && !salesMapOk) {
++      hint.textContent = 'Your sales file needs the sales mapping file first — tap “' +
++        (saved && saved.mappingData ? 'Change' : 'Add') + '” on the Sales card.' +
++        (oppFile ? ' The Opportunity report will still be generated.' : '');
++      hint.classList.remove('hidden');
++    } else {
++      hint.textContent = '';
++      hint.classList.add('hidden');
++    }
++  }
+ }
+ 
+ function initHomeScreen() {
+@@ -580,50 +620,90 @@ function initHomeScreen() {
+     const ext = file.name.split('.').pop().toLowerCase();
+     if (!['xlsx','xls','csv'].includes(ext)) { showToast('Pick a .xlsx or .csv file'); return; }
+     state.posFileName = file.name;
+-    posNameEl.textContent = file.name.length > 35
+-      ? file.name.substring(0, 32) + '...'
+-      : file.name;
++    posNameEl.textContent = '📄 ' + file.name;
+     posNameEl.classList.remove('hidden');
+     readFileAsArrayBuffer(file).then(buf => {
+       state.posFileBuffer = buf;
+-      genBtn.disabled = false;
++      refreshHomeState();
+     }).catch(() => showToast('Could not read file'));
+   }
+ 
++  // ── v64: Sales mapping — add/change straight from the Sales card ──
++  const mapInput = document.getElementById('mapping-file-input');
++  mapInput.addEventListener('change', () => {
++    const file = mapInput.files[0];
++    mapInput.value = '';
++    if (!file) return;
++    if (!file.name.match(/\.(xlsx|xls)$/i)) { showToast('Please pick the mapping .xlsx file'); return; }
++    readFileAsArrayBuffer(file).then(buf => {
++      const saved = loadFromStorage();
++      state.storeName         = (saved && saved.storeName) || state.storeName;
++      state.mappingFileBuffer = buf;
++      state.mappingFileName   = file.name;
++      try {
++        state.parsedMapping = Ingestion.readMappingFile(buf);
++        buildMappingReview(state.storeName, state.parsedMapping);
++        showScreen('screen-mapping-review');
++      } catch(err) {
++        showToast('Could not read that mapping file — is it the StoreIntel Column Mapping Template?');
++      }
++    }).catch(() => showToast('Could not read that file'));
++  });
++
++  // ── v64: Opportunity data file — same upload-zone pattern as sales ──
++  const oppZone  = document.getElementById('opp-upload-zone');
++  const oppInput = document.getElementById('opp-file-input');
++  oppZone.addEventListener('dragover',  e => { e.preventDefault(); oppZone.classList.add('drag-over'); });
++  oppZone.addEventListener('dragleave', ()  => oppZone.classList.remove('drag-over'));
++  oppZone.addEventListener('drop', e => {
++    e.preventDefault(); oppZone.classList.remove('drag-over');
++    if (e.dataTransfer.files[0]) _oppStoreFile(e.dataTransfer.files[0]);
++  });
++  oppInput.addEventListener('change', () => {
++    if (oppInput.files[0]) _oppStoreFile(oppInput.files[0]);
++  });
++
++  // ── v64: Opportunity mapping — add/change from the Opportunity card ──
++  const oppMapInput = document.getElementById('opp-mapping-file-input');
++  oppMapInput.addEventListener('change', () => {
++    const file = oppMapInput.files[0];
++    oppMapInput.value = '';
++    if (!file) return;
++    if (!file.name.match(/\.(xlsx|xls)$/i)) { showToast('Please pick the Opportunity mapping .xlsx file'); return; }
++    const reader = new FileReader();
++    reader.onload = e => {
++      const base64 = e.target.result.split(',')[1];
++      let count = 0;
++      try { count = parseOppMappingTemplate(base64).filledCount || 0; } catch(err) { count = 0; }
++      if (count > 0) {
++        localStorage.setItem('si_opp_mapping_b64', base64);
++        showToast('Opportunity mapping saved — ' + count + ' fields ✓');
++      } else {
++        // Never save a template that reads as 0 fields — it would silently
++        // override auto-detection and produce an empty report.
++        showToast('⚠ No columns found in that template — auto-detect will be used');
++      }
++      console.log('[OPP v64] Mapping upload:', file.name, count, 'fields');
++      updateOppMapRow();
++    };
++    reader.readAsDataURL(file);
++  });
++
+   genBtn.addEventListener('click', startGenerate);
+ 
+   // Mapping summary toggle
+   document.getElementById('btn-toggle-mapping')?.addEventListener('click', function() {
+     const rows = document.getElementById('mapping-summary-rows');
+     rows.classList.toggle('hidden');
+-    this.textContent = rows.classList.contains('hidden')
+-      ? 'View column mapping ▾' : 'Hide column mapping ▴';
+-  });
+-
+-  // Update mapping — re-run setup with store name pre-filled
+-  document.getElementById('btn-update-mapping').addEventListener('click', () => {
+-    const saved = loadFromStorage();
+-    // Pre-fill store name so owner doesn't retype it
+-    const storeInput = document.getElementById('setup-store-name');
+-    if (storeInput && saved?.storeName) storeInput.value = saved.storeName;
+-    state.storeName        = saved?.storeName || '';
+-    state.mappingFileBuffer = null;
+-    state.mappingFileName   = '';
+-    // Reset mapping file name display
+-    const nameEl = document.getElementById('mapping-file-name');
+-    if (nameEl) { nameEl.textContent = ''; nameEl.classList.add('hidden'); }
+-    document.getElementById('btn-setup-continue').disabled = !state.storeName;
+-    showScreen('screen-setup');
+-    showToast('Upload a new mapping file to update');
++    this.textContent = rows.classList.contains('hidden') ? 'View' : 'Hide';
+   });
+ 
+   // Reset store → go back to setup (full reset)
+   document.getElementById('btn-reset-store').addEventListener('click', () => {
+-    if (confirm('Change store? This clears the store name and mapping.')) {
++    if (confirm('Change store? This clears the store name and both mapping files.')) {
+       clearStorage();
+-      state.storeName     = '';
+-      state.posFileBuffer = null;
+-      state.posFileName   = '';
++      _clearHomeFiles();
++      state.storeName = '';
+       const storeInput = document.getElementById('setup-store-name');
+       if (storeInput) storeInput.value = '';
+       document.getElementById('btn-setup-continue').disabled = true;
+@@ -633,23 +713,14 @@ function initHomeScreen() {
+ 
+   // New report button on report screen
+   document.getElementById('btn-new-report')?.addEventListener('click', () => {
+-    state.posFileBuffer = null;
+-    state.posFileName   = '';
+-    _oppFileBuffer      = null;   // v55: clear NP file too
+-
+-    // Reset file input so same file can be re-picked
+-    posInput.value = '';
+-    posNameEl.textContent = '';
+-    posNameEl.classList.add('hidden');
+-    genBtn.disabled = true;
+-
+-    // Reset Opportunity section UI
+-    _oppResetUI();
++    _clearHomeFiles();
+ 
+     // Clear old report sections and reset to summary tab
+     Renderer.switchTab('tab-summary');
+     document.getElementById('kpi-zone').innerHTML = '';
+     document.getElementById('report-badge').innerHTML = '';
++    document.getElementById('report-store').textContent = '';
++    document.getElementById('report-period').textContent = '';
+     ['tab-insights','tab-category-content','tab-staff-content',
+      'tab-discount-content','tab-customers-content','tab-action-content',
+      'tab-trends-content']
+@@ -659,9 +730,6 @@ function initHomeScreen() {
+     const filterMount = document.getElementById('siFilterBarMount');
+     if (filterMount) filterMount.innerHTML = '';
+ 
+-    // v57: opp-report-container no longer used by renderOppReportPWA —
+-    // opp tabs/panels are removed via _oppResetUI() above instead.
+-
+     // v48: go to drawer if saved reports exist, else home
+     const savedForNew = loadFromStorage();
+     if (savedForNew) {
+@@ -669,50 +737,27 @@ function initHomeScreen() {
+       showScreen('screen-home');
+       initDrawerScreen(savedForNew.storeName, savedForNew.mappingData);
+     } else {
+-      showScreen('screen-home');
++      showScreen('screen-setup');
+     }
+   });
+ }
+ 
+-// ══════════════════════════════════════════════════════════════════
+-// OPPORTUNITY REGISTER — upfront upload handlers (v55)
+-// ══════════════════════════════════════════════════════════════════
+-
+-function oppExpandSection() {
+-  const expanded = document.getElementById('opp-expanded');
+-  const btn      = document.getElementById('opp-expand-btn');
+-  if (!expanded || !btn) return;
+-  const isOpen = expanded.style.display !== 'none';
+-  expanded.style.display = isOpen ? 'none' : 'block';
+-  if (isOpen) {
+-    btn.textContent       = '+ Step 2 — Upload Opportunity Register (optional)';
+-    btn.style.background  = 'rgba(26,122,122,0.12)';
+-    btn.style.color       = 'rgba(74,191,191,0.9)';
+-    btn.style.borderStyle = 'dashed';
+-    btn.style.borderColor = 'rgba(74,191,191,0.45)';
+-  } else {
+-    btn.textContent       = '− Opportunity Register (tap to collapse)';
+-    btn.style.background  = 'rgba(26,122,122,0.3)';
+-    btn.style.color       = '#fff';
+-    btn.style.borderStyle = 'solid';
+-    btn.style.borderColor = 'var(--teal,#1A7A7A)';
+-    if (typeof _oppValidateSavedMapping === 'function') _oppValidateSavedMapping();
+-    if (typeof _oppUpdateMappingLabel   === 'function') _oppUpdateMappingLabel();
+-  }
+-}
+-
+-function oppHandleDropUpfront(e) {
+-  e.preventDefault();
+-  const dz = document.getElementById('opp-drop-zone');
+-  if (dz) dz.style.background = '#e6f4f4';
+-  const file = e.dataTransfer.files[0];
+-  if (file) _oppStoreFile(file);
++// v64: forget both picked data files (mappings stay saved)
++function _clearHomeFiles() {
++  state.posFileBuffer = null;
++  state.posFileName   = '';
++  _oppFileBuffer      = null;
++  const posInput  = document.getElementById('pos-file-input');
++  const posNameEl = document.getElementById('pos-file-name');
++  if (posInput)  posInput.value = '';
++  if (posNameEl) { posNameEl.textContent = ''; posNameEl.classList.add('hidden'); }
++  _oppResetUI();
++  refreshHomeState();
+ }
+ 
+-function oppSelectFileUpfront(input) {
+-  const file = input.files[0];
+-  if (file) _oppStoreFile(file);
+-}
++// ══════════════════════════════════════════════════════════════════
++// OPPORTUNITY REGISTER — data file handlers (v64: card-based)
++// ══════════════════════════════════════════════════════════════════
+ 
+ function _oppStoreFile(file) {
+   const ext = file.name.split('.').pop().toLowerCase();
+@@ -722,46 +767,20 @@ function _oppStoreFile(file) {
+   }
+   readFileAsArrayBuffer(file).then(buf => {
+     _oppFileBuffer = buf;
+-    // Update UI
+-    const dropLbl = document.getElementById('opp-drop-label');
+-    const selDiv  = document.getElementById('opp-file-selected');
+-    const btn     = document.getElementById('opp-expand-btn');
+-    if (dropLbl) dropLbl.textContent = `📄 ${file.name}`;
+-    if (selDiv) {
+-      selDiv.style.display = 'block';
+-      selDiv.textContent   = `✅ ${file.name} — Opportunity Report will be generated`;
+-    }
+-    if (btn && !btn.textContent.includes('collapse')) {
+-      btn.textContent = `✅ Opportunity Register: ${file.name}`;
+-      btn.style.background  = '#1A7A7A';
+-      btn.style.color       = '#fff';
+-      btn.style.borderStyle = 'solid';
+-    }
+-    console.log('[OPP v55] NP file ready:', file.name);
++    const nameEl = document.getElementById('opp-file-name');
++    if (nameEl) { nameEl.textContent = '📄 ' + file.name; nameEl.classList.remove('hidden'); }
++    console.log('[OPP v64] NP file ready:', file.name);
++    refreshHomeState();
+   }).catch(() => showToast('Could not read the NP file'));
+ }
+ 
+ function _oppResetUI() {
+-  // Reset Opportunity section to default collapsed state
+-  const expanded  = document.getElementById('opp-expanded');
+-  const btn       = document.getElementById('opp-expand-btn');
+-  const dropLbl   = document.getElementById('opp-drop-label');
+-  const selDiv    = document.getElementById('opp-file-selected');
+-  const fileInp   = document.getElementById('opp-file-input');
+-  if (expanded) expanded.style.display = 'none';
+-  if (btn) {
+-    btn.textContent       = '+ Step 2 — Upload Opportunity Register (optional)';
+-    btn.style.background  = 'rgba(26,122,122,0.18)';
+-    btn.style.color       = '#4ABFBF';
+-    btn.style.borderStyle = 'dashed';
+-    btn.style.borderColor = 'rgba(74,191,191,0.45)';
+-  }
+-  if (dropLbl)  dropLbl.textContent = 'Tap to upload NP Register (Excel)';
+-  if (selDiv)   { selDiv.classList.add('hidden'); selDiv.textContent = ''; }
+-  if (fileInp)  fileInp.value = '';
+-  // Remove old opp tabs from tab bar and panels
++  const nameEl  = document.getElementById('opp-file-name');
++  const fileInp = document.getElementById('opp-file-input');
++  if (nameEl)  { nameEl.textContent = ''; nameEl.classList.add('hidden'); }
++  if (fileInp) fileInp.value = '';
++  // Remove old opp tabs from tab bar and panels; hide toggle
+   document.querySelectorAll('[data-report="opp"]').forEach(el => el.remove());
+-  // Hide toggle bar and reset to POS view
+   _oppHideToggleBar();
+ }
+ 
+@@ -798,11 +817,15 @@ function _applyReportView(view) {
+       toggleBtn.style.background  = 'rgba(201,151,58,0.15)';
+       toggleBtn.style.borderColor = 'rgba(201,151,58,0.4)';
+     }
+-    // Restore active POS tab
+-    const activePos = document.querySelector('.tab-btn.active:not([data-report])');
+-    if (!activePos) {
+-      const firstPosBtn = document.querySelector('.tab-btn:not([data-report])');
+-      if (firstPosBtn) firstPosBtn.click();
++    // Restore active POS tab.
++    // v64 FIX (pre-existing since v56): switching Opp → Sales left a blank
++    // screen. The Opp branch removes .active from every POS panel, but this
++    // branch only re-activated a tab when no POS *button* was active — and
++    // the button still was. Now always re-activate the remembered tab.
++    const posBtn = document.querySelector('.tab-btn.active:not([data-report])')
++                || document.querySelector('.tab-btn:not([data-report])');
++    if (posBtn && window.Renderer && typeof Renderer.switchTab === 'function') {
++      Renderer.switchTab(posBtn.getAttribute('data-tab'));
+     }
+   } else {
+     // Show Opp tabs, hide POS tabs
+@@ -878,103 +901,147 @@ function _oppHideToggleBar() {
+ // GENERATE REPORT
+ // ══════════════════════════════════════════════════════════════════
+ async function startGenerate() {
+-  if (!state.posFileBuffer) return;
++  // v64: EITHER file (or both) can generate. Previously this returned
++  // immediately without a sales file, so the Opportunity report could
++  // never be produced on its own.
+   const saved = loadFromStorage();
+-  if (!saved) { showError('No mapping found. Please set up your store first.'); return; }
++  if (!saved) { showError('Please enter your store name first.'); return; }
++
++  const wantPos = !!state.posFileBuffer && hasSalesMapping(saved.mappingData);
++  const wantOpp = !!_oppFileBuffer;
++  if (!wantPos && !wantOpp) return;
+ 
+   showScreen('screen-processing');
+-  setStep('Reading POS file…', 15);
+   document.getElementById('processing-store').textContent = saved.storeName;
+ 
+-  try {
+-    await delay(150);
+-    setStep('Applying column mapping…', 35);
+-
+-    const result = Ingestion.ingest(
+-      state.posFileBuffer,
+-      saved.storeName,
+-      Ingestion.JEWELLERY_CONFIG,
+-      saved.mappingData.mapping
+-    );
+-
+-    setStep(`${result.rawRowCount} rows found — calculating…`, 60);
+-    await delay(200);
++  // Clear any previous Opportunity tabs + toggle before building fresh
++  document.querySelectorAll('[data-report="opp"]').forEach(el => el.remove());
++  _oppHideToggleBar();
+ 
+-    // Run full analysis
+-    setStep('Running analysis…', 72);
+-    const analysisResults = Analysis.runAll(result.rows, Ingestion.JEWELLERY_CONFIG, saved.mappingData.mapping);
++  let pos = null;      // { result, analysisResults, period, range }
++  let opp = null;      // { oppResults, validation, range }
++  const problems = [];
+ 
+-    setStep('Building report…', 88);
+-    await delay(150);
++  // ── Phase 1a: Sales (POS) ─────────────────────────────────────
++  if (wantPos) {
++    try {
++      setStep('Reading sales file…', 15);
++      await delay(150);
++      setStep('Applying column mapping…', 30);
++      const result = Ingestion.ingest(
++        state.posFileBuffer,
++        saved.storeName,
++        Ingestion.JEWELLERY_CONFIG,
++        saved.mappingData.mapping
++      );
++      setStep(`${result.rawRowCount} sales rows found — calculating…`, 45);
++      await delay(150);
++      const analysisResults = Analysis.runAll(result.rows, Ingestion.JEWELLERY_CONFIG, saved.mappingData.mapping);
++      const allDates = result.rows.map(r => r.transaction_date_str).filter(Boolean).sort();
++      const period   = allDates.length
++        ? fmtDate(allDates[0]) + ' – ' + fmtDate(allDates[allDates.length - 1])
++        : 'Unknown period';
++      pos = { result, analysisResults, period,
++              range: allDates.length ? [allDates[0], allDates[allDates.length - 1]] : null };
++    } catch(err) {
++      console.error('[POS v64]', err);
++      problems.push('Sales file: ' + (err.message || 'could not be read'));
++    }
++  }
+ 
+-    // Period string
+-    const allDates = result.rows.map(r => r.transaction_date_str).filter(Boolean).sort();
+-    const period   = allDates.length
+-      ? fmtDate(allDates[0]) + ' – ' + fmtDate(allDates[allDates.length - 1])
+-      : 'Unknown period';
++  // ── Phase 1b: Opportunity (NP register) ───────────────────────
++  if (wantOpp) {
++    try {
++      setStep('Reading NP register…', wantPos ? 65 : 30);
++      await delay(100);
++      if (typeof ingestOpportunity !== 'function' || typeof runAll !== 'function') {
++        throw new Error('Opportunity engine not loaded — refresh the app and try again');
++      }
++      const sector = 'jewellery';
++      const { cleanRows, validation } = ingestOpportunity(_oppFileBuffer, sector);
++      if (!cleanRows || cleanRows.length === 0) {
++        throw new Error('no readable records found. Check the NP file has Date, Salesperson, Reason, Category and Value columns');
++      }
++      setStep(`${cleanRows.length} NP visits found — analysing…`, wantPos ? 80 : 65);
++      await delay(100);
++      const oppResults = runAll(cleanRows, validation, sector);
++      opp = { oppResults, validation,
++              range: validation.date_min ? [validation.date_min, validation.date_max] : null };
++    } catch(err) {
++      console.error('[OPP v64]', err);
++      problems.push('NP register: ' + (err.message || 'could not be read'));
++    }
++  }
+ 
+-    // Show screen FIRST so DOM is active, then render into it
+-    setStep('Done ✓', 100);
+-    await delay(100);
+-    showScreen('screen-report');
+-    await delay(50);
++  // Nothing worked → error screen with every reason
++  if (!pos && !opp) {
++    showError(problems.join('\n\n') || 'Could not process your files.');
++    return;
++  }
+ 
+-    Renderer.render(analysisResults, saved.storeName, period, result.confidence);
++  // ── Phase 2: render ───────────────────────────────────────────
++  setStep('Building report…', 92);
++  await delay(100);
++  setStep('Done ✓', 100);
++  await delay(80);
++  showScreen('screen-report');   // show FIRST so DOM is active, then render
++  await delay(50);
++
++  const filterMount = document.getElementById('siFilterBarMount');
++
++  if (pos) {
++    Renderer.render(pos.analysisResults, saved.storeName, pos.period, pos.result.confidence);
++    DateFilter.init(pos.result.rows, saved);
++    idbSaveReport(saved.storeName, state.posFileName, pos.result.rows)
++      .then(ok => { if (!ok) showToast('⚠ Report not saved (storage full?)'); })
++      .catch(e => { showToast('⚠ Save failed: ' + (e && e.message || e)); });
++  } else {
++    // Opportunity only: header comes from the NP data, no sales filter bar
++    if (filterMount) filterMount.innerHTML = '';
++    document.getElementById('report-store').textContent  = saved.storeName;
++    document.getElementById('report-period').textContent = opp.validation.period_label || '';
++    document.getElementById('report-badge').innerHTML =
++      `<span style="color:#4ABFBF;font-size:11px">📋 Opportunity Report · ${opp.validation.total_records} visits</span>`;
++  }
+ 
+-    // v40: initialise date filter
+-    DateFilter.init(result.rows, saved);
++  if (opp) {
++    if (typeof oppInjectCSS === 'function') oppInjectCSS();
++    renderOppReportPWA(opp.oppResults, saved.storeName);
++    console.log('[OPP v64] Rendered:', opp.oppResults.overview.total_footfalls, 'records');
++  }
+ 
+-    // v45: auto-save report to IndexedDB
+-    idbSaveReport(saved.storeName, state.posFileName, result.rows)
+-      .then(ok => {
+-        if (ok) showToast('Report saved ✓');
+-        else showToast('⚠ Report not saved (storage full?)');
+-      })
+-      .catch(e => { showToast('⚠ Save failed: ' + (e && e.message || e)); });
++  // View mode
++  const toggleBtn = document.getElementById('view-toggle-btn');
++  if (pos && opp) {
++    _oppShowToggleBar();                       // both → toggle, opens on Sales
++    showToast('Both reports ready — tap 📊 Sales at the top to switch');
++  } else if (opp) {
++    if (toggleBtn) toggleBtn.style.display = 'none';
++    _currentView = 'opp';
++    _applyReportView('opp');                   // Opportunity only
++  } else {
++    if (toggleBtn) toggleBtn.style.display = 'none';
++    _currentView = 'pos';
++    _applyReportView('pos');                   // Sales only
++  }
+ 
+-    // ── v57: Opportunity Report pipeline ────────────────────────
+-    // FIX: removed dead `document.getElementById('opp-report-container')`
+-    // gate. renderOppReportPWA() writes directly to .tab-bar/.tab-panels
+-    // and never used that container — the check was always false,
+-    // silently blocking this entire block on every run.
+-    if (_oppFileBuffer && typeof ingestOpportunity === 'function') {
+-      try {
+-        const sector = 'jewellery';
+-        const { cleanRows, validation, storeName: oppStore }
+-          = ingestOpportunity(_oppFileBuffer, sector);
+-
+-        if (cleanRows && cleanRows.length > 0) {
+-          const oppResults  = runAll(cleanRows, validation, sector);
+-          const genDate     = new Date().toLocaleDateString('en-IN',
+-            { day: '2-digit', month: 'short', year: 'numeric' });
+-          const displayName = oppStore || saved.storeName || 'Store';
+-
+-          if (typeof oppInjectCSS === 'function') oppInjectCSS();
+-          renderOppReportPWA(oppResults, displayName);
+-          _oppShowToggleBar();
+-          showToast('Opportunity Report ready — tap toggle above to view');
+-          console.log('[OPP v57] Rendered:', oppResults.overview.total_footfalls, 'records');
+-        } else {
+-          showToast('⚠ Opportunity file: no readable records found');
+-        }
+-      } catch(oppErr) {
+-        console.error('[OPP v57] Error:', oppErr.message || oppErr);
+-        showToast('⚠ Opp error: ' + (oppErr.message || 'unknown'));
+-      }
+-    } else if (_oppFileBuffer) {
+-      // Engine not loaded yet — wait and retry once
+-      setTimeout(() => {
+-        if (typeof ingestOpportunity === 'function') {
+-          const ev = new Event('opp-retry');
+-          document.dispatchEvent(ev);
+-        }
+-      }, 1000);
++  // Period check — only when both reports exist
++  const badge = document.getElementById('report-badge');
++  if (pos && opp && pos.range && opp.range) {
++    const ym = d => d.slice(0, 7);
++    const same = ym(pos.range[0]) === ym(opp.range[0]) && ym(pos.range[1]) === ym(opp.range[1]);
++    if (!same && badge) {
++      const fmtR = r => fmtDate(r[0]) + ' – ' + fmtDate(r[1]);
++      badge.insertAdjacentHTML('beforeend',
++        `<div class="rpt-note">⚠ Different periods — Sales: ${fmtR(pos.range)} · Opportunity: ${fmtR(opp.range)}</div>`);
+     }
+-    // ── END Opportunity Report ───────────────────────────────────
++  }
+ 
+-  } catch(err) {
+-    console.error(err);
+-    showError(err.message || 'Could not process your POS file. Check the file is correct.');
++  // One file failed but the other worked → say so, don't hide it
++  if (problems.length) {
++    if (badge) badge.insertAdjacentHTML('beforeend',
++      `<div class="rpt-note">⚠ ${problems.join(' · ')}</div>`);
++    showToast('⚠ ' + problems[0]);
+   }
+ }
+ 
+@@ -1189,6 +1256,7 @@ document.addEventListener('DOMContentLoaded', () => {
+   });
+   document.getElementById('btn-drawer-change-store')?.addEventListener('click', () => {
+     clearStorage();
++    _clearHomeFiles();
+     state.storeName = '';
+     const storeInput = document.getElementById('setup-store-name');
+     if (storeInput) storeInput.value = '';
+@@ -1242,6 +1310,9 @@ document.addEventListener('DOMContentLoaded', () => {
+     showScreen(saved ? 'screen-home' : 'screen-setup');
+   });
+ 
++  // v64: drop a saved Opportunity mapping that reads as 0 fields
++  if (typeof _oppValidateSavedMapping === 'function') _oppValidateSavedMapping();
++
+   // Decide first screen
+   const saved = loadFromStorage();
+   if (saved) {
+@@ -1339,6 +1410,11 @@ async function initDrawerScreen(storeName, mappingData) {
+ async function loadSavedReport(id) {
+   const saved = loadFromStorage();
+   if (!saved) return;
++  if (!hasSalesMapping(saved.mappingData)) {
++    showToast('Add your sales mapping file to reopen saved sales reports');
++    showScreen('screen-home');
++    return;
++  }
+ 
+   // Find the report in IDB
+   const reports = await idbGetReports(saved.storeName);
+diff --git a/engine/analysis_opp_v1.2.js b/engine/analysis_opp_v1.2.js
+new file mode 100644
+index 0000000..b612b1e
+--- /dev/null
++++ b/engine/analysis_opp_v1.2.js
+@@ -0,0 +1,584 @@
++/**
++ * StoreIntel — Opportunity Report Analysis Engine
++ * Version: analysis_opp_v1.2.js
++ * Date:    2026-12-02 (v1.2: no invented making-charge %)
++ *
++ * v1.2 CHANGE FROM v1.1:
++ *   computeDiagnosis() used `storeAMC = 18.0` whenever the NP register had
++ *   no making-charge (AMC) column. Stores without that column were told
++ *   "Your average AMC is 18% — customers expect 14%. The 4% gap cost you…"
++ *   — a number that came from nowhere. Now storeAMC / amc_gap are null
++ *   when there is no AMC data, and the PRICE insight says what IS known
++ *   (count + value lost on price) and how to unlock the comparison.
++ *   Stores WITH an AMC column (e.g. Mia) get exactly the v1.1 output.
++ *   ⚠ R2: opp_analysis (Web Python) needs the same change.
++ * Platform: Mobile PWA (Vanilla JS, runs in-browser)
++ *
++ * Purpose:
++ *   Takes clean rows from ingestion_opp_v1.1.js and computes all
++ *   metrics for the 5-tab Opportunity Report:
++ *     Tab 1 — Overview     : headline KPIs + reason split + insight
++ *     Tab 2 — Diagnosis    : root cause ranked + category matrix +
++ *                            salesperson pattern + EA gap + insights
++ *     Tab 3 — Opportunity  : prioritised contact list P1/P2/P3
++ *                            with suggested message per customer
++ *     Tab 4 — Stock Gaps   : demand signals — stock now / reprice /
++ *                            size depth / competitor intel
++ *     Tab 5 — Trends       : monthly trend (only if 2+ months)
++ *
++ * Mirrors:
++ *   opp_analysis_v1.1.py (Web Python) — identical output structure.
++ *   Any difference = parity defect (R2).
++ *
++ * Standing rules:
++ *   R1 — Versioned: analysis_opp_v1.1.js
++ *   R2 — Output structure identical to opp_analysis_v1.1.py
++ *   R3 — Sector-neutral core. Jewellery additive.
++ *   R4 — Jewellery first. Leather/Apparel defined, not yet active.
++ */
++
++'use strict';
++
++// ─────────────────────────────────────────────────────────────────────────────
++// CONSTANTS — mirrors opp_analysis_v1.1.py
++// ─────────────────────────────────────────────────────────────────────────────
++
++const AMC_MARKET_BENCHMARK = 14.0;
++const STOCK_GAP_MIN_REQUESTS = 2;
++
++const P1_LABEL = 'Call Today';
++const P2_LABEL = 'Follow Up';
++const P3_LABEL = 'When Stocked';
++
++const REASON_LABELS = {
++  DESIGN:       'Design Gap',
++  PRICE:        'Making Charges / Price',
++  SIZE:         'Size Not Available',
++  WEIGHT:       'Weight Not Available',
++  AVAILABILITY: 'Product Not in Store',
++  OTHER:        'Other',
++};
++
++const COMPETITOR_CONTEXT = {
++  TANISHQ:      'Design benchmark',
++  GRT:          'Price benchmark',
++  MALABAR:      'Price / service benchmark',
++  LALITHA:      'Price benchmark',
++  KALYAN:       'Price benchmark',
++  LOCAL:        'Price benchmark (local unorganised)',
++  'LOCAL STORE':'Price benchmark (local unorganised)',
++  HIDESIGN:     'Design / brand benchmark',
++  BAGGIT:       'Price benchmark',
++};
++
++// Specific demand patterns scanned in remarks
++const DEMAND_PATTERNS = [
++  /SOUTH\s+SCREW/i, /COUPLE\s+RING/i, /KASU\s+MAL[AI]/i,
++  /ANTIC\s+NECKLACE/i, /U\s+TYPE\s+HARAM/i, /BABY\s+BANGLE/i,
++  /ROSE\s+GOLD/i, /MMTC/i, /PLATINUM\s+(?:RING|CHAIN|BANGLE)/i,
++  /SILVER\s+(?:ANKLET|RING)/i, /SNAKE\s+CHAIN/i, /KADA\s+BANGLE/i,
++  /NORMAL\s+SCREW/i, /FANCY\s+CHAIN/i, /CZ\s+(?:STONE|JEWEL)/i,
++  /RUBY\s+STONE/i, /VINAYAGAR\s+RING/i, /ROPE\s+CHAIN/i,
++  /BALL\s+(?:TYPE\s+)?CHAIN/i,
++];
++
++// ─────────────────────────────────────────────────────────────────────────────
++// UTILITY HELPERS — mirrors opp_analysis_v1.1.py helpers
++// ─────────────────────────────────────────────────────────────────────────────
++
++function fmtINR(v) {
++  if (v >= 1e7)  return `₹${(v/1e7).toFixed(2)}Cr`;
++  if (v >= 1e5)  return `₹${(v/1e5).toFixed(2)}L`;
++  if (v >= 1e3)  return `₹${(v/1e3).toFixed(1)}K`;
++  return `₹${Math.round(v).toLocaleString('en-IN')}`;
++}
++
++function pct(part, total, dec = 0) {
++  if (!total) return 0;
++  return +((part / total) * 100).toFixed(dec);
++}
++
++function groupBy(rows, key) {
++  const m = {};
++  for (const r of rows) {
++    const k = r[key] ?? '__null__';
++    if (!m[k]) m[k] = [];
++    m[k].push(r);
++  }
++  return m;
++}
++
++function sumField(rows, field) {
++  return rows.reduce((s, r) => s + (r[field] || 0), 0);
++}
++
++function extractDemandSignals(rows) {
++  const counter = {};
++  for (const r of rows) {
++    const rem = (r.np_remarks || '').toUpperCase();
++    for (const pat of DEMAND_PATTERNS) {
++      const label = pat.source.replace(/\\s\+/g,' ').replace(/[()]/g,'').trim();
++      if (pat.test(rem)) counter[label] = (counter[label] || 0) + 1;
++    }
++  }
++  return Object.entries(counter).sort((a,b)=>b[1]-a[1]);
++}
++
++// ─────────────────────────────────────────────────────────────────────────────
++// TAB 1 — OVERVIEW
++// ─────────────────────────────────────────────────────────────────────────────
++
++function computeOverview(rows, validation) {
++  const total      = rows.length;
++  const totalValue = sumField(rows, 'np_value');
++  const avgValue   = total > 0 ? totalValue / total : 0;
++
++  const shownRows  = rows.filter(r => r.np_product_shown === true);
++  const p1Rows     = rows.filter(r => r.np_product_shown === true && r.np_reason === 'PRICE');
++
++  const reasonCounts = {}, reasonValues = {};
++  for (const r of rows) {
++    reasonCounts[r.np_reason] = (reasonCounts[r.np_reason] || 0) + 1;
++    reasonValues[r.np_reason] = (reasonValues[r.np_reason] || 0) + r.np_value;
++  }
++
++  const reasonSplit = Object.entries(REASON_LABELS).map(([reason, label]) => {
++    const count = reasonCounts[reason] || 0;
++    const value = reasonValues[reason] || 0;
++    return { reason, label, count, value: Math.round(value), value_fmt: fmtINR(value), pct: pct(count, total) };
++  });
++
++  const newCount    = rows.filter(r => r.np_customer_type === 'NEW').length;
++  const oldCount    = rows.filter(r => r.np_customer_type === 'RETURNING').length;
++  const genderCounts= {}, occasionCounts = {};
++  for (const r of rows) {
++    if (r.np_gender)  genderCounts[r.np_gender]  = (genderCounts[r.np_gender]  || 0) + 1;
++    if (r.np_occasion)occasionCounts[r.np_occasion]=(occasionCounts[r.np_occasion]||0)+1;
++  }
++
++  const p1Value     = sumField(p1Rows, 'np_value');
++  const recValue    = sumField(shownRows,'np_value');
++
++  // v1.2: no "₹0 is recoverable — 0 customers" when there are no P1 rows
++  const insight = p1Rows.length > 0
++    ? `${fmtINR(p1Value)} is recoverable this week — ${p1Rows.length} customers ` +
++      `selected a product but walked away on making charges alone. ` +
++      `One targeted call campaign can convert these.`
++    : `${shownRows.length} customers saw a product they liked (${fmtINR(recValue)}). ` +
++      `None left on price alone — follow up on design and availability instead.`;
++
++  return {
++    total_footfalls:       total,
++    total_value:           Math.round(totalValue),
++    total_value_fmt:       fmtINR(totalValue),
++    avg_value:             Math.round(avgValue),
++    avg_value_fmt:         fmtINR(avgValue),
++    recoverable_count:     shownRows.length,
++    recoverable_value:     Math.round(recValue),
++    recoverable_value_fmt: fmtINR(recValue),
++    recoverable_pct:       pct(shownRows.length, total),
++    p1_count:              p1Rows.length,
++    p1_value:              Math.round(p1Value),
++    p1_value_fmt:          fmtINR(p1Value),
++    reason_split:          reasonSplit,
++    new_count:             newCount,
++    old_count:             oldCount,
++    new_pct:               pct(newCount, total),
++    gender_counts:         genderCounts,
++    occasion_counts:       occasionCounts,
++    period_label:          validation.period_label || '',
++    insight,
++  };
++}
++
++// ─────────────────────────────────────────────────────────────────────────────
++// TAB 2 — DIAGNOSIS
++// ─────────────────────────────────────────────────────────────────────────────
++
++function computeDiagnosis(rows, sector = 'jewellery') {
++  const total = rows.length;
++
++  // Category × Reason matrix
++  const catGroups  = groupBy(rows, 'np_category');
++  const categoryMatrix = Object.entries(catGroups)
++    .sort((a,b) => sumField(b[1],'np_value') - sumField(a[1],'np_value'))
++    .map(([cat, grp]) => {
++      const row = { category: cat, total: grp.length,
++                    value: Math.round(sumField(grp,'np_value')),
++                    value_fmt: fmtINR(sumField(grp,'np_value')) };
++      for (const r of Object.keys(REASON_LABELS))
++        row[r.toLowerCase()] = grp.filter(x=>x.np_reason===r).length;
++      return row;
++    });
++
++  // Salesperson pattern
++  const salespersonStats = Object.entries(groupBy(rows, 'np_salesperson'))
++    .map(([sp, grp]) => {
++      const unavail  = grp.filter(r => r.np_product_shown === false);
++      const eaOffered= unavail.filter(r => r.np_alternate_offered === true).length;
++      const reasonCt = {};
++      for (const r of grp) reasonCt[r.np_reason] = (reasonCt[r.np_reason]||0)+1;
++      const topReason = Object.entries(reasonCt).sort((a,b)=>b[1]-a[1])[0]?.[0] || '—';
++      return {
++        salesperson:        sp,
++        total_nps:          grp.length,
++        value:              Math.round(sumField(grp,'np_value')),
++        value_fmt:          fmtINR(sumField(grp,'np_value')),
++        product_shown_pct:  pct(grp.filter(r=>r.np_product_shown===true).length, grp.length),
++        ea_offer_pct:       unavail.length > 0 ? pct(eaOffered, unavail.length) : null,
++        top_reason:         topReason,
++        top_reason_label:   REASON_LABELS[topReason] || topReason,
++      };
++    })
++    .sort((a,b) => b.value - a.value);
++
++  // EA gap
++  const unavailRows = rows.filter(r => r.np_product_shown === false);
++  const eaGapRows   = unavailRows.filter(r => r.np_alternate_offered === false);
++  const eaGapValue  = sumField(eaGapRows, 'np_value');
++  const eaGapPct    = pct(eaGapRows.length, unavailRows.length);
++  const eaInsight   = `${eaGapRows.length} customers left when product was unavailable ` +
++    `and no alternate was offered. That is ${eaGapPct}% of all unavailable-product NPs ` +
++    `where Endless Aisle was never used. Staff training on EA is the lowest-cost recovery action available.`;
++
++  // Per-reason insights
++  const designRows  = rows.filter(r => r.np_reason === 'DESIGN');
++  const designCats  = {}; 
++  for (const r of designRows) designCats[r.np_category]=(designCats[r.np_category]||0)+r.np_value;
++  const topDesignCat   = Object.entries(designCats).sort((a,b)=>b[1]-a[1])[0];
++  const demandSigs     = extractDemandSignals(designRows);
++  const topAsk         = demandSigs[0]?.[0] || 'specific designs';
++  const designPct      = pct(designRows.length, total);
++  const designValue    = sumField(designRows, 'np_value');
++
++  const priceRows   = rows.filter(r => r.np_reason === 'PRICE');
++  const amcValues   = rows.map(r=>r.np_amc_pct).filter(v=>v!=null&&v>0);
++  // v1.2: null when the register has no AMC column — never invent a number
++  const storeAMC    = amcValues.length ? +(amcValues.reduce((a,b)=>a+b,0)/amcValues.length).toFixed(1) : null;
++  const amcGap      = storeAMC != null ? +(storeAMC - AMC_MARKET_BENCHMARK).toFixed(1) : null;
++  const priceValue  = sumField(priceRows,'np_value');
++  const compInPrice = priceRows.flatMap(r=>(r.np_competitor_ref||'').split(',').map(c=>c.trim()).filter(Boolean));
++  const compCt      = {};
++  for (const c of compInPrice) compCt[c]=(compCt[c]||0)+1;
++  const topComp     = Object.entries(compCt).sort((a,b)=>b[1]-a[1])[0]?.[0] || 'Local stores';
++
++  const sizeRows    = rows.filter(r => r.np_reason === 'SIZE');
++  const sizeCats    = {};
++  for (const r of sizeRows) sizeCats[r.np_category]=(sizeCats[r.np_category]||0)+1;
++  const topSizeCat  = Object.entries(sizeCats).sort((a,b)=>b[1]-a[1])[0]?.[0] || '—';
++  const sizeCodes   = {};
++  for (const r of sizeRows) if(r.np_size) sizeCodes[r.np_size]=(sizeCodes[r.np_size]||0)+1;
++  const topSize     = Object.entries(sizeCodes).sort((a,b)=>b[1]-a[1])[0]?.[0] || '—';
++
++  const weightRows  = rows.filter(r => r.np_reason === 'WEIGHT');
++  const weightCats  = {};
++  for (const r of weightRows) weightCats[r.np_category]=(weightCats[r.np_category]||0)+r.np_value;
++  const topWeightCat= Object.entries(weightCats).sort((a,b)=>b[1]-a[1])[0]?.[0] || '—';
++
++  const reasonInsights = {
++    DESIGN: {
++      count: designRows.length,
++      value: Math.round(designValue), value_fmt: fmtINR(designValue),
++      pct: designPct,
++      top_category:    topDesignCat?.[0] || '—',
++      top_cat_value:   Math.round(topDesignCat?.[1] || 0),
++      top_cat_value_fmt: fmtINR(topDesignCat?.[1] || 0),
++      top_ask: topAsk,
++      product_not_available_count: designRows.filter(r=>r.np_product_shown===false).length,
++      insight: `${designPct}% of lost footfall is a design gap. These customers came with intent. ` +
++               `Stocking ${topAsk} alone could recover ${fmtINR(topDesignCat?.[1]||0)} in missed sales.`,
++    },
++    PRICE: {
++      count: priceRows.length,
++      value: Math.round(priceValue), value_fmt: fmtINR(priceValue),
++      pct: pct(priceRows.length, total),
++      store_amc: storeAMC, market_benchmark: AMC_MARKET_BENCHMARK, amc_gap: amcGap,
++      top_competitor: topComp,
++      insight: priceRows.length === 0 ? null
++        : storeAMC != null
++        ? `Your average AMC is ${storeAMC}% — customers expect ${AMC_MARKET_BENCHMARK}%. ` +
++          `The ${amcGap}% gap cost you ${fmtINR(priceValue)} across ${priceRows.length} customers ` +
++          `in this period. ${topComp} was mentioned as the price reference.`
++        : `${priceRows.length} customers (${fmtINR(priceValue)}) left on making charges / price. ` +
++          `Add a making-charge % column to your NP register to compare against the ${AMC_MARKET_BENCHMARK}% market level.`,
++    },
++    SIZE: {
++      count: sizeRows.length,
++      value: Math.round(sumField(sizeRows,'np_value')), value_fmt: fmtINR(sumField(sizeRows,'np_value')),
++      pct: pct(sizeRows.length, total),
++      top_category: topSizeCat, top_size: topSize,
++      insight: sizeRows.length > 0
++        ? `${sizeRows.length} customers needed a size you did not have. ` +
++          `The most requested missing size is ${topSize} in ${topSizeCat}. Quick restock fix.`
++        : null,
++    },
++    WEIGHT: {
++      count: weightRows.length,
++      value: Math.round(sumField(weightRows,'np_value')), value_fmt: fmtINR(sumField(weightRows,'np_value')),
++      pct: pct(weightRows.length, total),
++      top_category: topWeightCat, insight: null,
++    },
++  };
++
++  // Jewellery-specific extras
++  let jewelleryExtras = {};
++  if (sector === 'jewellery') {
++    const karatCt = {};
++    for (const r of rows) if (r.np_karat) karatCt[r.np_karat]=(karatCt[r.np_karat]||0)+1;
++    const clusterGroups = groupBy(rows,'np_cluster');
++    const clusterBreakdown = Object.entries(clusterGroups)
++      .map(([cl,grp])=>({ cluster:cl, count:grp.length,
++                          value:Math.round(sumField(grp,'np_value')),
++                          value_fmt:fmtINR(sumField(grp,'np_value')) }))
++      .sort((a,b)=>b.value-a.value);
++    jewelleryExtras = { karat_demand: karatCt, cluster_breakdown: clusterBreakdown };
++  }
++
++  return {
++    category_matrix: categoryMatrix,
++    salesperson_stats: salespersonStats,
++    ea_gap_count:    eaGapRows.length,
++    ea_gap_pct:      eaGapPct,
++    ea_gap_value:    Math.round(eaGapValue),
++    ea_gap_value_fmt:fmtINR(eaGapValue),
++    ea_insight:      eaInsight,
++    reason_insights: reasonInsights,
++    jewellery:       jewelleryExtras,
++  };
++}
++
++// ─────────────────────────────────────────────────────────────────────────────
++// TAB 3 — OPPORTUNITY (Contact List)
++// ─────────────────────────────────────────────────────────────────────────────
++
++function computeOpportunity(rows) {
++  function buildCard(r, priority, priorityLabel) {
++    const hasComp = !!(r.np_competitor_ref);
++    const cat     = r.np_category || '';
++    const name    = r.np_customer_name || 'there';
++
++    let message;
++    if (hasComp) {
++      message = `Hi ${name}, we understand you've seen options elsewhere. ` +
++                `We'd love to show you what makes ours different — could we arrange a quick visit?`;
++    } else if (priority === 'P1') {
++      message = `Hi ${name}, we have a special making charge offer this week on ` +
++                `${cat ? cat.charAt(0)+cat.slice(1).toLowerCase() : 'the item you liked'}. ` +
++                `Would you like to come back and take another look?`;
++    } else if (priority === 'P2') {
++      message = `Hi ${name}, we just received new designs in ` +
++                `${cat ? cat.charAt(0)+cat.slice(1).toLowerCase() : 'your category of interest'} ` +
++                `— thought of you. Worth a quick visit?`;
++    } else {
++      message = `Hi ${name}, good news — the ` +
++                `${cat ? cat.charAt(0)+cat.slice(1).toLowerCase() : 'item'} ` +
++                `you were looking for is now available. Shall we keep one aside for you?`;
++    }
++
++    const remarks = r.np_remarks || '';
++    return {
++      priority, priority_label: priorityLabel,
++      customer_name:    r.np_customer_name || '—',
++      mobile:           r.np_mobile || '—',
++      salesperson:      r.np_salesperson || '—',
++      team:             r.np_team || '—',
++      category:         cat || '—',
++      occasion:         r.np_occasion || '—',
++      value:            Math.round(r.np_value || 0),
++      value_fmt:        fmtINR(r.np_value || 0),
++      reason:           r.np_reason,
++      reason_label:     REASON_LABELS[r.np_reason] || r.np_reason,
++      np_date:          r.np_date || '',
++      remarks_short:    remarks.length > 120 ? remarks.slice(0,120)+'…' : remarks,
++      competitor_flag:  hasComp,
++      competitor:       r.np_competitor_ref || '',
++      message,
++      customer_type:    r.np_customer_type || '—',
++    };
++  }
++
++  const p1 = rows.filter(r=>r.np_product_shown===true && r.np_reason==='PRICE')
++                 .sort((a,b)=>b.np_value-a.np_value).map(r=>buildCard(r,'P1',P1_LABEL));
++  const p2 = rows.filter(r=>r.np_product_shown===true && r.np_reason==='DESIGN')
++                 .sort((a,b)=>b.np_value-a.np_value).map(r=>buildCard(r,'P2',P2_LABEL));
++  const p3 = rows.filter(r=>r.np_product_shown===false)
++                 .sort((a,b)=>b.np_value-a.np_value).map(r=>buildCard(r,'P3',P3_LABEL));
++
++  return {
++    p1_cards: p1, p2_cards: p2, p3_cards: p3,
++    p1_count: p1.length, p2_count: p2.length, p3_count: p3.length,
++    p1_value: Math.round(sumField(p1,'value')), p1_value_fmt: fmtINR(sumField(p1,'value')),
++    p2_value: Math.round(sumField(p2,'value')), p2_value_fmt: fmtINR(sumField(p2,'value')),
++    p3_value: Math.round(sumField(p3,'value')), p3_value_fmt: fmtINR(sumField(p3,'value')),
++    total_cards: p1.length+p2.length+p3.length,
++    competitor_count: [...p1,...p2,...p3].filter(c=>c.competitor_flag).length,
++  };
++}
++
++// ─────────────────────────────────────────────────────────────────────────────
++// TAB 4 — STOCK GAPS
++// ─────────────────────────────────────────────────────────────────────────────
++
++function computeStockGaps(rows, sector = 'jewellery') {
++  // Stock Now — unavailable product, grouped by category
++  const unavail    = rows.filter(r=>r.np_product_shown===false);
++  const unavailCat = groupBy(unavail,'np_category');
++  const stockNow   = Object.entries(unavailCat)
++    .map(([cat,grp])=>({
++      category: cat, requests: grp.length,
++      value: Math.round(sumField(grp,'np_value')),
++      value_fmt: fmtINR(sumField(grp,'np_value')),
++      top_ask: extractDemandSignals(grp)[0]?.[0]?.replace(/\\s\+/g,' ') || null,
++      action: 'Stock immediately',
++    }))
++    .filter(r=>r.requests >= STOCK_GAP_MIN_REQUESTS)
++    .sort((a,b)=>b.value-a.value);
++
++  // Reprice — PRICE NPs by category with AMC data
++  const priceRows = rows.filter(r=>r.np_reason==='PRICE');
++  const priceCat  = groupBy(priceRows,'np_category');
++  const reprice   = Object.entries(priceCat).map(([cat,grp])=>{
++    const amcs    = grp.map(r=>r.np_amc_pct).filter(v=>v!=null&&v>0);
++    const amcMean = amcs.length ? +(amcs.reduce((a,b)=>a+b,0)/amcs.length).toFixed(1) : null;
++    return {
++      category: cat, nps: grp.length,
++      value: Math.round(sumField(grp,'np_value')), value_fmt: fmtINR(sumField(grp,'np_value')),
++      your_amc: amcMean, market_amc: AMC_MARKET_BENCHMARK,
++      gap: amcMean != null ? +(amcMean-AMC_MARKET_BENCHMARK).toFixed(1) : null,
++      action: `Review making charge — customers expect ${AMC_MARKET_BENCHMARK}%`,
++    };
++  }).sort((a,b)=>b.value-a.value);
++
++  // Size depth
++  const sizeRows  = rows.filter(r=>r.np_reason==='SIZE');
++  const sizeCat   = groupBy(sizeRows,'np_category');
++  const sizeGaps  = [];
++  for (const [cat,grp] of Object.entries(sizeCat)) {
++    const sizeCt = {};
++    for (const r of grp) if(r.np_size) sizeCt[r.np_size]=(sizeCt[r.np_size]||0)+1;
++    for (const [sz,cnt] of Object.entries(sizeCt)) {
++      const val = sumField(grp.filter(r=>r.np_size===sz),'np_value');
++      sizeGaps.push({ category:cat, size:sz, requests:cnt,
++                      value:Math.round(val), value_fmt:fmtINR(val), action:'Add size to inventory' });
++    }
++  }
++  sizeGaps.sort((a,b)=>b.value-a.value);
++
++  // Competitor intel
++  const compCounter = {};
++  for (const r of rows.filter(r=>r.np_competitor_ref)) {
++    for (const comp of r.np_competitor_ref.split(',').map(c=>c.trim()).filter(Boolean)) {
++      if (!compCounter[comp]) compCounter[comp]={count:0,value:0,categories:new Set()};
++      compCounter[comp].count++;
++      compCounter[comp].value += r.np_value||0;
++      if (r.np_category) compCounter[comp].categories.add(r.np_category);
++    }
++  }
++  const compIntel = Object.entries(compCounter)
++    .sort((a,b)=>b[1].value-a[1].value)
++    .map(([comp,d])=>({
++      competitor: comp, mentions: d.count,
++      value: Math.round(d.value), value_fmt: fmtINR(d.value),
++      context: COMPETITOR_CONTEXT[comp] || 'Benchmark comparison',
++      categories: [...d.categories],
++    }));
++
++  const topItem   = stockNow[0];
++  const stockInsight = topItem
++    ? `Your NP register contains ${stockNow.length} distinct demand signals worth ` +
++      `${fmtINR(stockNow.reduce((s,x)=>s+x.value,0))} in total. The top item — ` +
++      `${topItem.category} — was requested ${topItem.requests} times with ` +
++      `${topItem.value_fmt} at stake and zero stock today.`
++    : '';
++
++  // Jewellery weight demand
++  let jewelleryExtras = {};
++  if (sector === 'jewellery') {
++    const buckets = [
++      {label:'0–2g',min:0,max:2},{label:'2–4g',min:2,max:4},{label:'4–8g',min:4,max:8},
++      {label:'8–16g',min:8,max:16},{label:'16–24g',min:16,max:24},{label:'24–32g',min:24,max:32},
++      {label:'32–48g',min:32,max:48},{label:'48–64g',min:48,max:64},{label:'64–80g',min:64,max:80},
++      {label:'80g+',min:80,max:Infinity},
++    ];
++    const weightDemand = buckets.map(b=>{
++      const grp = rows.filter(r=>r.np_weight_g!=null&&r.np_weight_g>b.min&&r.np_weight_g<=b.max);
++      return { bucket:b.label, count:grp.length,
++               value:Math.round(sumField(grp,'np_value')), value_fmt:fmtINR(sumField(grp,'np_value')) };
++    }).filter(b=>b.count>0).sort((a,b)=>b.value-a.value);
++    jewelleryExtras = { weight_demand: weightDemand };
++  }
++
++  return { stock_now:stockNow, reprice, size_gaps:sizeGaps, comp_intel:compIntel,
++           stock_insight:stockInsight, jewellery:jewelleryExtras };
++}
++
++// ─────────────────────────────────────────────────────────────────────────────
++// TAB 5 — TRENDS
++// ─────────────────────────────────────────────────────────────────────────────
++
++function computeTrends(rows) {
++  const months = [...new Set(rows.map(r=>r.np_month).filter(Boolean))].sort();
++  if (months.length < 2) return { available: false, months_found: months.length };
++
++  const monthGroups = groupBy(rows,'np_month');
++  const monthly     = months.map(m=>{
++    const grp = monthGroups[m] || [];
++    return { month:m, count:grp.length,
++             value:Math.round(sumField(grp,'np_value')), value_fmt:fmtINR(sumField(grp,'np_value')) };
++  });
++
++  const reasonTrend = months.map(m=>{
++    const grp = monthGroups[m]||[];
++    const row = {month:m};
++    for (const r of Object.keys(REASON_LABELS))
++      row[r.toLowerCase()] = grp.filter(x=>x.np_reason===r).length;
++    return row;
++  });
++
++  const last2 = monthly.slice(-2);
++  const momChange = last2.length===2 ? {
++    from_month: last2[0].month, to_month: last2[1].month,
++    count_delta: last2[1].count - last2[0].count,
++    value_delta: last2[1].value - last2[0].value,
++    value_delta_fmt: fmtINR(Math.abs(last2[1].value - last2[0].value)),
++    direction: last2[1].count > last2[0].count ? 'worse' : 'better',
++  } : null;
++
++  return { available:true, months_found:months.length, monthly, reason_trend:reasonTrend, mom_change:momChange };
++}
++
++// ─────────────────────────────────────────────────────────────────────────────
++// MAIN — runAll()
++// ─────────────────────────────────────────────────────────────────────────────
++
++/**
++ * Run all 5 analysis modules.
++ * Returns single results object — the only function renderer_opp_v1.0.js needs.
++ * Output structure mirrors opp_analysis_v1.1.py run_all() (R2).
++ *
++ * @param {Array}  cleanRows  - from ingestion_opp_v1.1.js ingestOpportunity()
++ * @param {Object} validation - from ingestion_opp_v1.1.js validateOpp()
++ * @param {string} sector     - 'jewellery' | 'leather' | 'apparel'
++ * @returns {Object} results
++ */
++function runAll(cleanRows, validation, sector = 'jewellery') {
++  return {
++    overview:    computeOverview(cleanRows, validation),
++    diagnosis:   computeDiagnosis(cleanRows, sector),
++    opportunity: computeOpportunity(cleanRows),
++    stock_gaps:  computeStockGaps(cleanRows, sector),
++    trends:      computeTrends(cleanRows),
++    meta: {
++      sector,
++      total_records:  cleanRows.length,
++      period_label:   validation.period_label || '',
++      engine_version: 'analysis_opp_v1.2',
++    },
++  };
++}
++
++// Export
++if (typeof module !== 'undefined' && module.exports) {
++  module.exports = { runAll, computeOverview, computeDiagnosis,
++                     computeOpportunity, computeStockGaps, computeTrends };
++}
+diff --git a/engine/ingestion_opp_v1.3.js b/engine/ingestion_opp_v1.3.js
+new file mode 100644
+index 0000000..e47ec8f
+--- /dev/null
++++ b/engine/ingestion_opp_v1.3.js
+@@ -0,0 +1,643 @@
++/**
++ * StoreIntel — Opportunity Report Ingestion Engine
++ * Version: ingestion_opp_v1.3.js
++ * Date:    2026-12-02 (v1.3: future-dated rows no longer stretch the period)
++ *
++ * v1.3 CHANGE FROM v1.2:
++ *   validateOpp() built date_min/date_max/period_label from ALL rows, so one
++ *   typo row (e.g. 15.04.2027 in an Apr–May 2026 register) made the report
++ *   header read "April 2026 – April 2027". Rows dated after today are now
++ *   left out of the period (they stay in the data, nothing is deleted) and
++ *   counted in validation.future_count so the report can say so.
++ *   ⚠ R2: opp_ingestion (Web Python) needs the same change.
++ * Platform: Mobile PWA (Vanilla JS, runs in-browser via SheetJS)
++ *
++ * v1.2 CHANGE FROM v1.1:
++ *   parseOppMappingTemplate() was reporting 0 fields on correctly filled
++ *   mapping templates. Root cause: XLSX.utils.sheet_to_json(ws,
++ *   {header:1}) indexes each row array relative to the sheet's ACTUAL
++ *   USED RANGE, not literal spreadsheet columns. This template's used
++ *   range starts at column B (column A is blank), so row[0] was really
++ *   column B, row[1] = C, row[2] = D, row[3] = E — everything shifted
++ *   one column right of what the code assumed (row[2] = C = universal
++ *   field name 'np_xxx', row[3] = D = store's column name). In practice
++ *   row[2] was reading column D's already-filled value ("DATE", "RSO
++ *   NAME", etc.) instead of column C's "np_date" etc. — since those
++ *   values never start with "np_", every row silently failed the
++ *   `universal.startsWith('np_')` check and got skipped, producing
++ *   filledCount = 0 regardless of how correctly the template was filled.
++ *   FIX: force the parsed range to start at true column A (index 0)
++ *   via an explicit `range` option, so row[N] always means column
++ *   N+1 (A=0, B=1, C=2, D=3...) exactly as the rest of the function
++ *   assumes, regardless of which column the sheet's content happens
++ *   to start at.
++ *
++ * Purpose:
++ *   Reads a store's Opportunity Register (NP file) uploaded via file picker,
++ *   maps columns to universal Opportunity Schema using the stored mapping,
++ *   normalises values, and returns a clean array of row objects ready for
++ *   analysis_opp_v1.0.js.
++ *
++ * Mirrors:
++ *   opp_ingestion_v1.0.py (Web Python) — must produce identical rows
++ *   for identical input. Any difference is a parity defect (R2).
++ *
++ * Dependencies:
++ *   SheetJS (xlsx.full.min.js) — must be loaded before this module.
++ *   Mapping stored in localStorage key: 'si_opp_mapping_b64'
++ *
++ * Standing rules (R1–R4):
++ *   R1 — This file is versioned: ingestion_opp_v1.3.js
++ *   R2 — Output schema identical to opp_ingestion_v1.0.py
++ *   R3 — Core schema sector-neutral. Sector fields additive.
++ *   R4 — Jewellery first. Leather/Apparel defined but not active.
++ */
++
++'use strict';
++
++// ─────────────────────────────────────────────────────────────────────────────
++// UNIVERSAL OPPORTUNITY SCHEMA — mirrors opp_ingestion_v1.0.py
++// ─────────────────────────────────────────────────────────────────────────────
++
++const OPP_MANDATORY_FIELDS = new Set([
++  'np_date', 'np_salesperson', 'np_reason', 'np_category', 'np_value'
++]);
++
++// Canonical reason values — maps raw store values to standard set
++const NP_REASON_MAP = {
++  'DESIGN':       'DESIGN',
++  'AMC':          'PRICE',   // AMC = making charges = price complaint
++  'PRICE':        'PRICE',
++  'MC':           'PRICE',
++  'MAKING':       'PRICE',
++  'SIZE':         'SIZE',
++  'WEIGHT':       'WEIGHT',
++  'AVAILABILITY': 'AVAILABILITY',
++  'NOT AVAILABLE':'AVAILABILITY',
++  'OTHER':        'OTHER',
++};
++
++const CUSTOMER_TYPE_MAP = {
++  'NEW':       'NEW',
++  'OLD':       'RETURNING',
++  'RETURNING': 'RETURNING',
++  'EXISTING':  'RETURNING',
++};
++
++const OCCASION_MAP = {
++  'DAILY WEAR': 'DAILY WEAR',
++  'DAILY':      'DAILY WEAR',
++  'FUNCTION':   'FUNCTION',
++  'GIFTING':    'GIFTING',
++  'GIFT':       'GIFTING',
++};
++
++// Competitor keywords — scanned in remarks (uppercase match)
++const COMPETITOR_KEYWORDS = [
++  'TANISHQ','GRT','MALABAR','LALITHA','KALYAN',
++  'JOY ALUKKAS','PC JEWELLER','TBZ','SENCO',
++  'LOCAL STORE','LOCAL',
++  'HIDESIGN','BAGGIT','CAPRESE',
++  'ZARA','H&M','WESTSIDE','MAX',
++];
++
++
++// ─────────────────────────────────────────────────────────────────────────────
++// MAPPING TEMPLATE READER
++// Reads the Opportunity Mapping Template (xlsx) stored as base64
++// in localStorage key 'si_opp_mapping_b64'
++// ─────────────────────────────────────────────────────────────────────────────
++
++/**
++ * Parse the Opportunity Mapping Template from base64 string.
++ * Returns { mapping: {universal_field: store_col}, storeName, sector, filledCount }
++ * Sheet: 'Opportunity Mapping'
++ * Col index 2 = Universal Field Name (np_xxx)
++ * Col index 3 = Store's Column Name (filled by store owner)
++ */
++function parseOppMappingTemplate(base64String) {
++  const mapping     = {};
++  let storeName     = '';
++  let sector        = 'jewellery';
++  let filledCount   = 0;
++
++  try {
++    const wb = XLSX.read(base64String, { type: 'base64' });
++    const sheetName = wb.SheetNames.find(n => n === 'Opportunity Mapping')
++                   || wb.SheetNames[1]; // fallback to second sheet
++    if (!sheetName) return { mapping, storeName, sector, filledCount };
++
++    const ws = wb.Sheets[sheetName];
++
++    // v1.2 FIX: force column indexing to start at true column A (index 0),
++    // regardless of which column the sheet's used range actually begins at.
++    // Without this, sheet_to_json's row arrays are indexed relative to the
++    // sheet's leftmost USED column — if that's column B (column A blank,
++    // as in this template), every row[N] silently shifts one column right
++    // of what the rest of this function assumes.
++    const range = XLSX.utils.decode_range(ws['!ref']);
++    range.s.c = 0;
++    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', range });
++
++    // Row index 6 (0-based) = row 7 in Excel = store name / sector row
++    if (rows[6]) {
++      storeName = String(rows[6][3] || '').trim();
++      const sectorRaw = String(rows[6][4] || '').trim().toLowerCase();
++      if (sectorRaw.includes('leather'))          sector = 'leather';
++      else if (sectorRaw.includes('apparel') ||
++               sectorRaw.includes('clothing'))    sector = 'apparel';
++      else                                         sector = 'jewellery';
++    }
++
++    for (const row of rows) {
++      if (!Array.isArray(row) || row.length < 4) continue;
++      const universal = String(row[2] || '').trim();
++      const storeCol  = String(row[3] || '').trim();
++
++      if (!universal.startsWith('np_'))        continue;
++      if (!storeCol || storeCol === 'nan')     continue;
++      if (storeCol.includes('← FILL THIS IN')) continue;
++
++      mapping[universal] = storeCol;
++      filledCount++;
++    }
++  } catch (e) {
++    console.error('[OPP INGESTION] Error parsing mapping template:', e);
++  }
++
++  return { mapping, storeName, sector, filledCount };
++}
++
++/**
++ * Auto-detect column mapping when no template is available.
++ * Matches known Opportunity Register column patterns (case-insensitive).
++ * Returns best-effort mapping dict.
++ */
++function autoDetectOppMapping(columns) {
++  const colLower = {};
++  for (const c of columns) colLower[c.toLowerCase().trim()] = c;
++
++  const patterns = {
++    np_date:              ['date','visit date','np date'],
++    np_salesperson:               ['rso name','rso','staff name','executive','salesperson'],
++    np_reason:            ['np reason','reason','why np','npreason'],
++    np_category:          ['category','product category','item'],
++    np_value:             ['value','amount','price','product value'],
++    np_customer_name:     ['customer name','client name','name'],
++    np_mobile:            ['mobile','phone','contact','mobile no'],
++    np_customer_type:     ['new/old customer','new/old','customer type'],
++    np_occasion:          ['occation','occasion','purpose'],
++    np_gender:            ['gender'],
++    np_product_shown:     ['product avl','product available','available'],
++    np_alternate_offered: ['endless aisle','ea','alternate'],
++    np_team:              ['team'],
++    np_remarks:           ['remarks','notes','comments'],
++    np_attended_by:       ['attended by','supervised by'],
++    np_design_req:        ['design req','design request'],
++    np_quantity:          ['quantity','qty','pieces'],
++    // Jewellery
++    np_karat:             ['karat','purity','karatage'],
++    np_gold_rate:         ['gold rate','rate'],
++    np_weight_g:          ['weight','grams','wt'],
++    np_cluster:           ['cluster'],
++    np_amc_pct:           ['amc','making charge','mc'],
++    np_size:              ['size/length','size','length'],
++    np_dia_carat:         ['dia carat','diamond carat','carats'],
++  };
++
++  const mapping = {};
++  for (const [field, keywords] of Object.entries(patterns)) {
++    for (const kw of keywords) {
++      if (colLower[kw]) { mapping[field] = colLower[kw]; break; }
++    }
++  }
++  return mapping;
++}
++
++
++// ─────────────────────────────────────────────────────────────────────────────
++// DATE PARSING — mirrors Python _parse_date()
++// ─────────────────────────────────────────────────────────────────────────────
++
++/**
++ * Parse a date value from any common format.
++ * Returns { date: Date, str: 'YYYY-MM-DD', month: 'YYYY-MM', week: 'YYYY-Www' }
++ * or null if unparseable.
++ */
++function parseOppDate(val) {
++  if (val === null || val === undefined || val === '') return null;
++
++  // JS Date object (SheetJS cellDates:true)
++  if (val instanceof Date && !isNaN(val)) {
++    return _dateParts(val);
++  }
++
++  // SheetJS serial number
++  if (typeof val === 'number' && val > 40000 && val < 60000) {
++    const d = XLSX.SSF.parse_date_code(val);
++    if (d) {
++      const dt = new Date(d.y, d.m - 1, d.d);
++      return _dateParts(dt);
++    }
++  }
++
++  // String formats
++  const s = String(val).replace(/\s+/g, '').trim();
++  if (!s || s.toLowerCase() === 'nan') return null;
++
++  const formats = [
++    // DD.MM.YYYY
++    { re: /^(\d{2})\.(\d{2})\.(\d{4})$/, order: [3,2,1] },
++    // DD/MM/YYYY
++    { re: /^(\d{2})\/(\d{2})\/(\d{4})$/, order: [3,2,1] },
++    // YYYY-MM-DD
++    { re: /^(\d{4})-(\d{2})-(\d{2})$/, order: [1,2,3] },
++    // DD-MM-YYYY
++    { re: /^(\d{2})-(\d{2})-(\d{4})$/, order: [3,2,1] },
++    // MM/DD/YYYY
++    { re: /^(\d{2})\/(\d{2})\/(\d{4})$/, order: [3,1,2] },
++  ];
++
++  for (const { re, order } of formats) {
++    const m = s.match(re);
++    if (m) {
++      const yr = parseInt(m[order[0]]);
++      const mo = parseInt(m[order[1]]) - 1;
++      const dy = parseInt(m[order[2]]);
++      const dt = new Date(yr, mo, dy);
++      if (!isNaN(dt)) return _dateParts(dt);
++    }
++  }
++
++  // Last resort: native Date parse
++  const dt = new Date(s);
++  if (!isNaN(dt)) return _dateParts(dt);
++
++  return null;
++}
++
++function _dateParts(dt) {
++  const yr  = dt.getFullYear();
++  const mo  = String(dt.getMonth() + 1).padStart(2, '0');
++  const dy  = String(dt.getDate()).padStart(2, '0');
++  const str = `${yr}-${mo}-${dy}`;
++  const month = `${yr}-${mo}`;
++
++  // ISO week number
++  const jan4 = new Date(yr, 0, 4);
++  const week = Math.ceil((((dt - jan4) / 86400000) + jan4.getDay() + 1) / 7);
++  const weekStr = `${yr}-W${String(week).padStart(2, '0')}`;
++
++  return { date: dt, str, month, week: weekStr };
++}
++
++
++// ─────────────────────────────────────────────────────────────────────────────
++// NORMALISATION HELPERS
++// ─────────────────────────────────────────────────────────────────────────────
++
++function normReason(val) {
++  if (!val || val === null) return 'OTHER';
++  const s = String(val).toUpperCase().trim();
++  for (const [key, canon] of Object.entries(NP_REASON_MAP)) {
++    if (s.includes(key)) return canon;
++  }
++  return 'OTHER';
++}
++
++function normBool(val) {
++  if (val === null || val === undefined || val === '') return null;
++  const s = String(val).toUpperCase().trim();
++  if (s === 'YES' || s === 'Y') return true;
++  if (s === 'NO'  || s === 'N') return false;
++  return null;
++}
++
++function normStr(val) {
++  if (val === null || val === undefined) return null;
++  const s = String(val).trim();
++  return s && s.toLowerCase() !== 'nan' ? s : null;
++}
++
++function normNum(val, fallback = 0) {
++  if (val === null || val === undefined || val === '') return fallback;
++  const n = parseFloat(String(val).replace(/,/g, ''));
++  return isNaN(n) ? fallback : n;
++}
++
++function toTitleCase(s) {
++  if (!s) return null;
++  return s.replace(/\w\S*/g, t => t.charAt(0).toUpperCase() + t.substr(1).toLowerCase());
++}
++
++function extractCompetitor(remarks) {
++  if (!remarks) return '';
++  const up = String(remarks).toUpperCase();
++  return COMPETITOR_KEYWORDS.filter(c => up.includes(c)).join(', ');
++}
++
++
++// ─────────────────────────────────────────────────────────────────────────────
++// APPLY MAPPING
++// ─────────────────────────────────────────────────────────────────────────────
++
++/**
++ * Rename raw columns to universal field names using the mapping.
++ * Returns array of row objects with universal field names.
++ */
++function applyOppMapping(rawRows, mapping) {
++  // Build reverse: storeCol → universalField
++  const reverseMap = {};
++  for (const [univ, storeCol] of Object.entries(mapping)) {
++    reverseMap[storeCol] = univ;
++  }
++
++  return rawRows.map(raw => {
++    const row = {};
++    for (const [col, val] of Object.entries(raw)) {
++      const univ = reverseMap[col];
++      if (univ) row[univ] = val;
++    }
++    return row;
++  });
++}
++
++
++// ─────────────────────────────────────────────────────────────────────────────
++// NORMALISE — mirrors Python normalise_opp()
++// ─────────────────────────────────────────────────────────────────────────────
++
++/**
++ * Normalise mapped rows to universal Opportunity Schema.
++ * Output must match opp_ingestion_v1.0.py normalise_opp() exactly (R2).
++ *
++ * @param {Array}  mappedRows - rows with universal field names
++ * @param {string} sector     - 'jewellery' | 'leather' | 'apparel'
++ * @returns {Array} clean normalised rows
++ */
++function normaliseOpp(mappedRows, sector = 'jewellery') {
++  const now = new Date();
++  const rows = [];
++
++  for (const raw of mappedRows) {
++    const row = {};
++
++    // ── Tier 1 — Mandatory ──────────────────────────────────────────────────
++    const dt = parseOppDate(raw.np_date);
++
++    // Flag but keep rows with clearly wrong year (typos like 2027 in 2026 file)
++    const yearOk = dt && Math.abs(dt.date.getFullYear() - now.getFullYear()) <= 2;
++
++    row.np_date     = dt && yearOk ? dt.str    : (dt ? dt.str : null);
++    row.np_date_str = row.np_date;
++    row.np_month    = dt && yearOk ? dt.month  : (dt ? dt.month : null);
++    row.np_week     = dt && yearOk ? dt.week   : (dt ? dt.week  : null);
++
++    row.np_salesperson      = toTitleCase(normStr(raw.np_salesperson));
++    row.np_reason   = normReason(raw.np_reason);
++    row.np_category = normStr(raw.np_category) ? String(raw.np_category).toUpperCase().trim() : null;
++    row.np_value    = normNum(raw.np_value, 0);
++
++    // ── Tier 2 — Recommended ────────────────────────────────────────────────
++    row.np_customer_name  = toTitleCase(normStr(raw.np_customer_name));
++    row.np_mobile         = normStr(raw.np_mobile);
++    row.np_customer_type  = CUSTOMER_TYPE_MAP[String(raw.np_customer_type || '').toUpperCase().trim()] || null;
++    row.np_occasion       = OCCASION_MAP[String(raw.np_occasion || '').toUpperCase().trim()]
++                            || (normStr(raw.np_occasion) ? String(raw.np_occasion).toUpperCase().trim() : null);
++    row.np_gender         = normStr(raw.np_gender) ? String(raw.np_gender).toUpperCase().trim() : null;
++    row.np_product_shown  = normBool(raw.np_product_shown);
++    row.np_alternate_offered = normBool(raw.np_alternate_offered);
++    row.np_team           = normStr(raw.np_team) ? String(raw.np_team).toUpperCase().trim() : null;
++    row.np_remarks        = normStr(raw.np_remarks);
++
++    // ── Tier 4 — Optional ───────────────────────────────────────────────────
++    row.np_attended_by    = toTitleCase(normStr(raw.np_attended_by));
++    row.np_design_req     = normStr(raw.np_design_req) ? String(raw.np_design_req).toUpperCase().trim() : null;
++    row.np_quantity       = Math.max(1, Math.round(normNum(raw.np_quantity, 1)));
++    row.np_competitor_ref = extractCompetitor(row.np_remarks);
++
++    // ── Sector-specific fields ───────────────────────────────────────────────
++    if (sector === 'jewellery') {
++      const karat = normNum(raw.np_karat, 0);
++      row.np_karat     = karat > 0 ? karat : null;
++      const rate  = normNum(raw.np_gold_rate, 0);
++      row.np_gold_rate = rate > 0 ? rate : null;
++      const wt    = normNum(raw.np_weight_g, 0);
++      row.np_weight_g  = wt > 0 ? wt : null;
++      row.np_cluster   = normStr(raw.np_cluster) ? String(raw.np_cluster).toUpperCase().trim() : null;
++      const amc   = normNum(raw.np_amc_pct, 0);
++      row.np_amc_pct   = amc > 0 ? amc : null;
++      row.np_size      = normStr(raw.np_size) ? String(raw.np_size).toUpperCase().trim() : null;
++      row.np_dia_carat = normStr(raw.np_dia_carat);
++
++    } else if (sector === 'leather') {
++      // Leather — defined, not yet active (R4)
++      row.np_material   = normStr(raw.np_material);
++      row.np_colour     = normStr(raw.np_colour);
++      row.np_sku_type   = normStr(raw.np_sku_type);
++      row.np_price_band = normStr(raw.np_price_band);
++
++    } else if (sector === 'apparel') {
++      // Apparel — defined, not yet active (R4)
++      row.np_size_apparel    = normStr(raw.np_size_apparel);
++      row.np_colour_apparel  = normStr(raw.np_colour_apparel);
++      row.np_fit             = normStr(raw.np_fit);
++      row.np_collection      = normStr(raw.np_collection);
++      row.np_fabric          = normStr(raw.np_fabric);
++    }
++
++    // Skip completely empty records (no date and no value)
++    if (!row.np_date && row.np_value === 0) continue;
++
++    rows.push(row);
++  }
++
++  return rows;
++}
++
++
++// ─────────────────────────────────────────────────────────────────────────────
++// VALIDATION — mirrors Python validate_opp()
++// ─────────────────────────────────────────────────────────────────────────────
++
++/**
++ * Run post-normalisation validation.
++ * Returns summary object — used in report header and console log.
++ * Output must match opp_ingestion_v1.0.py validate_opp() (R2).
++ */
++function validateOpp(cleanRows, mapping) {
++  const total      = cleanRows.length;
++  const totalValue = cleanRows.reduce((s, r) => s + (r.np_value || 0), 0);
++  const avgValue   = total > 0 ? totalValue / total : 0;
++
++  // v1.3: period comes from rows dated up to today; future dates = typos
++  const _t = new Date();
++  const todayStr = `${_t.getFullYear()}-${String(_t.getMonth()+1).padStart(2,'0')}-${String(_t.getDate()).padStart(2,'0')}`;
++  const allDates = cleanRows.map(r => r.np_date).filter(Boolean);
++  const futureCount = allDates.filter(d => d > todayStr).length;
++  const dates = allDates.filter(d => d <= todayStr).sort();
++  const dateMin = dates[0]  || null;
++  const dateMax = dates[dates.length - 1] || null;
++
++  // Period label
++  let periodLabel = '';
++  if (dateMin && dateMax) {
++    const d1 = new Date(dateMin);
++    const d2 = new Date(dateMax);
++    const months = ['January','February','March','April','May','June',
++                    'July','August','September','October','November','December'];
++    if (d1.getMonth() === d2.getMonth() && d1.getFullYear() === d2.getFullYear()) {
++      periodLabel = `${months[d1.getMonth()]} ${d1.getFullYear()}`;
++    } else if (d1.getFullYear() === d2.getFullYear()) {
++      periodLabel = `${months[d1.getMonth()]} – ${months[d2.getMonth()]} ${d1.getFullYear()}`;
++    } else {
++      periodLabel = `${months[d1.getMonth()]} ${d1.getFullYear()} – ${months[d2.getMonth()]} ${d2.getFullYear()}`;
++    }
++  }
++
++  // Reason counts
++  const reasonCounts = {};
++  for (const r of cleanRows) {
++    reasonCounts[r.np_reason] = (reasonCounts[r.np_reason] || 0) + 1;
++  }
++
++  const missing = [...OPP_MANDATORY_FIELDS].filter(f => !(f in mapping));
++
++  return {
++    total_records:    total,
++    total_value:      Math.round(totalValue),
++    avg_value:        Math.round(avgValue),
++    date_min:         dateMin,
++    date_max:         dateMax,
++    period_label:     periodLabel,
++    future_count:     futureCount,
++    reason_counts:    reasonCounts,
++    missing_mandatory: missing,
++    fields_mapped:    Object.keys(mapping).length,
++  };
++}
++
++
++// ─────────────────────────────────────────────────────────────────────────────
++// MAIN ENTRY POINT — called by app.js on file upload
++// ─────────────────────────────────────────────────────────────────────────────
++
++/**
++ * Main ingestion entry point for Mobile PWA.
++ *
++ * @param {ArrayBuffer} fileBuffer  - NP file as ArrayBuffer (from FileReader)
++ * @param {string}      sector      - 'jewellery' | 'leather' | 'apparel'
++ * @returns {Object} { cleanRows, validation, mapping, storeName }
++ *
++ * Mapping is loaded from localStorage 'si_opp_mapping_b64'.
++ * Falls back to auto-detection if not found.
++ */
++function ingestOpportunity(fileBuffer, sector = 'jewellery') {
++  console.log('[OPP INGESTION] v1.3 — starting ingestion');
++
++  // Step 1: Read file with SheetJS
++  const wb = XLSX.read(fileBuffer, { type: 'array', cellDates: true });
++
++  // Pick sheet with most rows
++  let bestSheet = null, bestRows = -1;
++  for (const name of wb.SheetNames) {
++    const ws = wb.Sheets[name];
++    const rows = XLSX.utils.sheet_to_json(ws, { defval: '' });
++    if (rows.length > bestRows) { bestRows = rows.length; bestSheet = name; }
++  }
++
++  const ws      = wb.Sheets[bestSheet];
++  const rawRows = XLSX.utils.sheet_to_json(ws, { defval: '' });
++  console.log(`[OPP INGESTION] Sheet: '${bestSheet}', Rows: ${rawRows.length}`);
++
++  // Step 2: Load mapping
++  let mapping  = {};
++  let storeName = '';
++
++  const savedMapping = localStorage.getItem('si_opp_mapping_b64');
++  if (savedMapping) {
++    const tmpl = parseOppMappingTemplate(savedMapping);
++    mapping   = tmpl.mapping;
++    storeName = tmpl.storeName;
++    if (tmpl.sector && tmpl.sector !== 'jewellery') sector = tmpl.sector;
++    console.log(`[OPP INGESTION] Mapping from template: ${tmpl.filledCount} fields`);
++  } else {
++    const cols = rawRows.length > 0 ? Object.keys(rawRows[0]) : [];
++    mapping = autoDetectOppMapping(cols);
++    console.log(`[OPP INGESTION] Auto-detected mapping: ${Object.keys(mapping).length} fields`);
++  }
++
++  // Check mandatory fields
++  const missing = [...OPP_MANDATORY_FIELDS].filter(f => !(f in mapping));
++  if (missing.length > 0) {
++    console.warn(`[OPP INGESTION] Missing mandatory fields: ${missing.join(', ')}`);
++  }
++
++  // Step 3: Apply mapping
++  const mappedRows = applyOppMapping(rawRows, mapping);
++
++  // Step 4: Normalise
++  const cleanRows = normaliseOpp(mappedRows, sector);
++  console.log(`[OPP INGESTION] Records normalised: ${cleanRows.length}`);
++
++  // Step 5: Validate
++  const validation = validateOpp(cleanRows, mapping);
++  console.log('[OPP INGESTION] Complete:', {
++    records:     validation.total_records,
++    totalValue:  validation.total_value,
++    period:      validation.period_label,
++    reasonCounts: validation.reason_counts,
++  });
++
++  return { cleanRows, validation, mapping, storeName, sector };
++}
++
++
++/**
++ * Save Opportunity Mapping Template to localStorage.
++ * Called when the store owner uploads their mapping file in the UI.
++ *
++ * @param {ArrayBuffer} fileBuffer - mapping template file as ArrayBuffer
++ */
++function saveOppMappingTemplate(fileBuffer) {
++  // IMPORTANT: Do not use btoa(binary) — it breaks on binary data with bytes > 255.
++  // Callers must pass a proper base64 string obtained via FileReader.readAsDataURL().
++  // The fileBuffer param here accepts EITHER:
++  //   (a) ArrayBuffer — converts safely using Uint8Array chunk method
++  //   (b) base64 string (from readAsDataURL, prefix stripped) — stored directly
++  let b64;
++  if (typeof fileBuffer === 'string') {
++    // Already base64 (stripped of data URL prefix by caller)
++    b64 = fileBuffer;
++  } else {
++    // ArrayBuffer → base64 via chunk method (safe for all byte values)
++    const bytes = new Uint8Array(fileBuffer);
++    let binary  = '';
++    const CHUNK = 8192;
++    for (let i = 0; i < bytes.length; i += CHUNK) {
++      binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
++    }
++    b64 = btoa(binary);
++  }
++  localStorage.setItem('si_opp_mapping_b64', b64);
++
++  const tmpl = parseOppMappingTemplate(b64);
++  console.log(`[OPP MAPPING] Saved. Fields: ${tmpl.filledCount}, Store: '${tmpl.storeName}', Sector: ${tmpl.sector}`);
++  return tmpl;
++}
++
++
++// Export for use in app.js
++if (typeof module !== 'undefined' && module.exports) {
++  // Node/test environment
++  module.exports = {
++    ingestOpportunity,
++    saveOppMappingTemplate,
++    parseOppMappingTemplate,
++    normaliseOpp,
++    validateOpp,
++    parseOppDate,
++    NP_REASON_MAP,
++    OPP_MANDATORY_FIELDS,
++  };
++}
+diff --git a/engine/renderer_opp_pwa_v1.4.js b/engine/renderer_opp_pwa_v1.4.js
+new file mode 100644
+index 0000000..dacda6d
+--- /dev/null
++++ b/engine/renderer_opp_pwa_v1.4.js
+@@ -0,0 +1,704 @@
++/**
++ * StoreIntel — Opportunity Report PWA Renderer
++ * Version: renderer_opp_pwa_v1.4.js
++ * Date:    2026-12-02
++ *
++ * v1.4 CHANGE FROM v1.3:
++ *   1. NEW — "O0 · Today" at the top of the Overview tab: the answer to
++ *      "what do I do today?". Top 5 calls (P1 first, topped up from P2)
++ *      with one-tap Call / WhatsApp (message pre-filled), then up to 3
++ *      actions: what to stock, which staff brief to give (Endless Aisle),
++ *      which making charges to review. Each links to its full tab.
++ *      Built only from runAll() results — no new analysis.
++ *   2. FIX — Trends tab hid every month containing "2027" and always
++ *      showed "1 record dated April 2027 detected", for every store.
++ *      That text was written for Mia's file. From Jan 2027 it would have
++ *      hidden real data. Now only months AFTER the current month are
++ *      excluded, and the note appears only when that actually happens,
++ *      with the real count.
++ *   3. Values coming from the store's file are HTML-escaped in the new
++ *      section (names, remarks, categories).
++ *
++ * v1.3 CHANGE FROM v1.2:
++ *   Colors matched to the actual web view reference (not invented) —
++ *   the flat single-teal accent across every KPI card read as "sober."
++ *   Added oppKpiGreen/oppKpiBlue/oppKpiGold/oppKpiGrey helpers so each
++ *   stat carries its own semantic color, same logic the web view
++ *   already uses (red=urgent/P1, gold=follow-up/P2, grey=P3, green=
++ *   recoverable/positive, blue=informational), with brighter variants
++ *   (--teal-light, --green-light, --blue-light, --orange-light) so
++ *   text stays readable on the PWA's dark navy background — the web
++ *   view's hex values were tuned for a light cream page and would be
++ *   low-contrast used as-is on dark.
++ *
++ * v1.2 CHANGE FROM v1.1:
++ *   Added the priority filter bar to the Opportunity tab (OP2 — Contact
++ *   List), matching the web view's "🔴 Call Today / 🟡 Follow Up /
++ *   ⚪ When Stocked / All" buttons — this existed on desktop but was
++ *   missing from the PWA. Each contact row now carries a data-priority
++ *   attribute; a delegated click handler on the panel filters rows and
++ *   updates the visible count, same behaviour as the web view's
++ *   filterByPriority().
++ *
++ * v1.1 CHANGE FROM v1.0:
++ *   Root cause of "Opportunity tabs don't respond to tap" — the 5 dynamically
++ *   created tab buttons were appended to .tab-bar but NEVER given a click
++ *   listener. renderer.js's initTabs() only binds listeners to buttons that
++ *   exist at page load, and this file's own forEach loop that builds the
++ *   buttons also never called addEventListener. Net result: buttons existed
++ *   visually, taps did nothing, no error thrown anywhere.
++ *   FIX: each opp tab button now gets its own click listener at creation
++ *   time, calling window.Renderer.switchTab(...) — the same generic
++ *   switcher POS tabs use. No changes needed to renderer.js.
++ *
++ * Renders Opportunity Report using NATIVE PWA tab system.
++ * Same CSS classes as POS report. No separate DOM. No style injection.
++ *
++ * The existing tab-bar gets a second set of buttons (data-report="opp").
++ * The existing tab-panels div gets 5 new panels (data-report="opp").
++ * Toggle button in topbar switches which set is visible.
++ *
++ * Entry point: renderOppReportPWA(results, storeName)
++ */
++
++'use strict';
++
++// ── Helpers (same patterns as POS renderer) ───────────────────────────────
++
++function oppFmt(val) {
++  if (!val || isNaN(val)) return '—';
++  if (val >= 10000000) return `₹${(val/10000000).toFixed(2)}Cr`;
++  if (val >= 100000)   return `₹${(val/100000).toFixed(2)}L`;
++  if (val >= 1000)     return `₹${(val/1000).toFixed(1)}K`;
++  return `₹${Math.round(val).toLocaleString('en-IN')}`;
++}
++
++function oppKpi(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--teal,#1A7A7A)">
++    <div class="kpi-val" style="color:var(--teal-light,#4ABFBF)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiRed(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--red,#c0392b)">
++    <div class="kpi-val" style="color:var(--red,#c0392b)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiGreen(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--green,#1a6b45)">
++    <div class="kpi-val" style="color:var(--green-light,#4CAF7D)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiBlue(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--blue,#1a4a8b)">
++    <div class="kpi-val" style="color:var(--blue-light,#6FA8E0)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiGold(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--amber,#c9973a)">
++    <div class="kpi-val" style="color:var(--amber-light,#e0b86a)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiGrey(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--grey,#8a9ab0)">
++    <div class="kpi-val" style="color:var(--white,#f5f0e8)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppSecTitle(code, title) {
++  return `<div class="sec-title">
++    <span class="sec-num" style="background:var(--teal,#1A7A7A)">${code}</span>${title}
++  </div>`;
++}
++
++function oppCallout(text, type) {
++  return `<div class="callout ${type}">${text}</div>`;
++}
++
++function oppBar(label, val, maxVal, fmtVal, color) {
++  const pct = maxVal > 0 ? Math.min((val/maxVal)*100, 100) : 0;
++  return `<div class="bar-row">
++    <div class="bar-lbl">${label}</div>
++    <div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(0)}%;background:${color||'var(--teal,#1A7A7A)'}"></div></div>
++    <div style="width:80px;text-align:right;font-size:12px;color:var(--muted,#888)">${fmtVal}</div>
++  </div>`;
++}
++
++function oppTable(headers, rows) {
++  const ths = headers.map(h => `<th${h.r?' class="r"':''}>${h.label}</th>`).join('');
++  const trs = rows.map(r => '<tr>' + r.map((c,i) => 
++    `<td${headers[i]?.r?' class="r"':''}>${c}</td>`).join('') + '</tr>').join('');
++  return `<div class="tbl-wrap"><table>
++    <thead><tr>${ths}</tr></thead>
++    <tbody>${trs}</tbody>
++  </table></div>`;
++}
++
++
++// ── v1.4: TODAY (O0) — what to do today ─────────────────────────────────
++
++function oppEsc(v) {
++  return String(v == null ? '' : v)
++    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
++    .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
++}
++
++// Indian mobile → digits for tel:/wa.me, or null if it doesn't look valid
++function oppPhone(raw) {
++  if (!raw || raw === '—') return null;
++  let d = String(raw).replace(/\.0+$/, '').replace(/\D/g, '');
++  if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
++  if (d.length === 10) return '91' + d;
++  if (d.length === 12 && d.startsWith('91')) return d;
++  return null;
++}
++
++function oppTitle(s) {
++  s = String(s || '');
++  return s ? s.charAt(0) + s.slice(1).toLowerCase() : s;
++}
++
++function oppBuildToday(results) {
++  const opp = results.opportunity || {};
++  const sg  = results.stock_gaps  || {};
++  const dia = results.diagnosis   || {};
++  const p1  = opp.p1_cards || [];
++  const p2  = opp.p2_cards || [];
++
++  // Top 5 calls: P1 first (price was the only barrier), topped up from P2
++  const calls = p1.slice(0, 5).concat(p2.slice(0, Math.max(0, 5 - Math.min(p1.length, 5))));
++  const callValue = calls.reduce((s, c) => s + (c.value || 0), 0);
++  const pLabel = { P1: 'Call Today', P2: 'Follow Up' };
++
++  const callRows = calls.map(c => {
++    const ph  = oppPhone(c.mobile);
++    const msg = encodeURIComponent(c.message || '');
++    const btns = ph
++      ? `<a class="today-btn" href="tel:+${ph}" aria-label="Call ${oppEsc(c.customer_name)}">📞</a>
++         <a class="today-btn wa" href="https://wa.me/${ph}?text=${msg}" target="_blank" rel="noopener" aria-label="WhatsApp ${oppEsc(c.customer_name)}">💬</a>`
++      : `<span class="today-nophone">No number</span>`;
++    return `<div class="today-call">
++      <div class="today-call-top">
++        <div class="today-call-who">
++          <div class="today-name">${oppEsc(c.customer_name)}
++            <span class="today-chip ${c.priority === 'P1' ? 'p1' : 'p2'}">${pLabel[c.priority] || ''}</span></div>
++          <div class="today-meta">${oppEsc(oppTitle(c.category))} · ${oppEsc(c.salesperson)} · <span class="today-val">${oppEsc(c.value_fmt)}</span></div>
++        </div>
++        <div class="today-btns">${btns}</div>
++      </div>
++      <details class="today-msg"><summary>Message</summary><div>${oppEsc(c.message)}</div></details>
++    </div>`;
++  }).join('');
++
++  // Up to 3 more actions, only when the data supports them
++  const acts = [];
++  const stock = (sg.stock_now || [])[0];
++  if (stock) {
++    acts.push({ icon:'📦', go:'opp-stock',
++      title: `Stock ${oppTitle(stock.category)}`,
++      detail: `${stock.requests} customer${stock.requests === 1 ? '' : 's'} asked and it wasn't in store · ${stock.value_fmt} at stake` +
++              (stock.top_ask ? ` · most asked: ${oppTitle(stock.top_ask)}` : '') });
++  }
++  if ((dia.ea_gap_count || 0) > 0) {
++    const weakest = (dia.salesperson_stats || [])
++      .filter(s => s.ea_offer_pct != null && s.ea_offer_pct < 30 && s.total_nps >= 3)
++      .sort((a, b) => a.ea_offer_pct - b.ea_offer_pct)[0];
++    acts.push({ icon:'🗣️', go:'opp-diagnosis',
++      title: 'Brief staff: offer Endless Aisle when stock is missing',
++      detail: `${dia.ea_gap_count} customer${dia.ea_gap_count === 1 ? '' : 's'} left with no alternate offered · ${dia.ea_gap_value_fmt}` +
++              (weakest ? ` · start with ${weakest.salesperson} (${weakest.ea_offer_pct}% offered)` : '') });
++  }
++  const priceIns = (dia.reason_insights || {}).PRICE || {};
++  const rp = (sg.reprice || [])[0];
++  if ((priceIns.count || 0) > 0 && rp) {
++    acts.push({ icon:'💰', go:'opp-stock',
++      title: `Review making charges on ${oppTitle(rp.category)}`,
++      detail: `${rp.nps} customer${rp.nps === 1 ? '' : 's'} left on price · ${rp.value_fmt}` +
++              (rp.your_amc != null ? ` · yours ${rp.your_amc}% vs ${rp.market_amc}% market` : '') });
++  }
++
++  const actRows = acts.map((a, i) => `
++    <button type="button" class="today-act" data-go="${a.go}">
++      <span class="today-act-num">${i + 2}</span>
++      <span class="today-act-body">
++        <span class="today-act-title">${a.icon} ${oppEsc(a.title)}</span>
++        <span class="today-act-detail">${oppEsc(a.detail)}</span>
++      </span>
++      <span class="today-act-go">›</span>
++    </button>`).join('');
++
++  const dateLbl = new Date().toLocaleDateString('en-IN', { weekday:'short', day:'numeric', month:'short' });
++
++  if (!calls.length && !acts.length) {
++    return `<div class="section today">
++      ${oppSecTitle('O0', 'Today')}
++      ${oppCallout('No customers to call yet — this needs NP rows where the product was shown and the reason was price or design.','info')}
++    </div>`;
++  }
++
++  return `<div class="section today">
++    ${oppSecTitle('O0', 'Today · ' + dateLbl)}
++    ${calls.length ? `
++      <div class="today-step">
++        <span class="today-act-num">1</span>
++        <div>
++          <div class="today-act-title">📞 Call these ${calls.length} first</div>
++          <div class="today-act-detail">${oppFmt(callValue)} at stake · they liked a product and left on ${calls.every(c => c.priority === 'P1') ? 'price' : calls.every(c => c.priority === 'P2') ? 'design' : 'price or design'}</div>
++        </div>
++      </div>
++      ${callRows}
++      <button type="button" class="today-all" data-go="opp-contacts" data-filter="${p1.length ? 'P1' : 'P2'}">
++        See all ${opp.total_cards || 0} contacts in Opportunity tab ›
++      </button>` : ''}
++    ${actRows}
++  </div>`;
++}
++
++// v1.4: "›" rows on Today jump to their tab (and pre-filter the contact list)
++function initOppTodayDelegation() {
++  const panel = document.getElementById('opp-overview');
++  if (!panel) return;
++  panel.addEventListener('click', function (e) {
++    const go = e.target.closest('[data-go]');
++    if (!go) return;
++    const tab = go.getAttribute('data-go');
++    if (window.Renderer && typeof window.Renderer.switchTab === 'function') {
++      window.Renderer.switchTab(tab);
++    }
++    const f = go.getAttribute('data-filter');
++    if (f && tab === 'opp-contacts') {
++      document.querySelector(`#opp-contacts .opp-filter-btn[data-filter="${f}"]`)?.click();
++    }
++  });
++}
++
++// ── TAB: Overview ─────────────────────────────────────────────────────────
++
++function oppBuildOverview(ov, results) {
++  const reasonCols = {
++    DESIGN:'var(--teal-light,#4ABFBF)', PRICE:'var(--red,#c0392b)',
++    SIZE:'var(--green-light,#4CAF7D)', WEIGHT:'var(--orange-light,#E29A56)', OTHER:'#888'
++  };
++  const maxVal = Math.max(...ov.reason_split.filter(r=>r.count>0).map(r=>r.value), 1);
++  const bars = ov.reason_split.filter(r=>r.count>0).map(r =>
++    oppBar(`${r.label} (${r.count})`, r.value, maxVal, r.value_fmt, reasonCols[r.reason])
++  ).join('');
++
++  const occRows = Object.entries(ov.occasion_counts||{})
++    .sort((a,b)=>b[1]-a[1])
++    .map(([k,v]) => [k, v, Math.round(v/ov.total_footfalls*100)+'%']);
++
++  const genRows = Object.entries(ov.gender_counts||{})
++    .sort((a,b)=>b[1]-a[1])
++    .map(([k,v]) => [k, v, Math.round(v/ov.total_footfalls*100)+'%']);
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      ${results ? oppBuildToday(results) : ''}
++      <div class="section">
++        ${oppSecTitle('O1','Summary')}
++        <div class="kpi-grid" style="grid-template-columns:repeat(2,1fr)">
++          ${oppKpi(ov.total_footfalls, 'Total Footfalls', ov.period_label)}
++          ${oppKpiRed(ov.total_value_fmt, 'Value at Stake', 'Total revenue at risk')}
++          ${oppKpiBlue(ov.avg_value_fmt, 'Avg per Footfall', '')}
++          ${oppKpiGreen(`${ov.recoverable_count} (${ov.recoverable_pct}%)`, 'Recoverable', 'Product was shown')}
++          ${oppKpiRed(`${ov.p1_count} customers`, 'Call Today (P1)', ov.p1_value_fmt)}
++        </div>
++        ${oppCallout('<strong>'+ov.insight+'</strong>', 'warn')}
++      </div>
++      <div class="section">
++        ${oppSecTitle('O2','Why They Left')}
++        ${bars}
++      </div>
++      <div class="section">
++        ${oppSecTitle('O3','Visit Profile')}
++        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
++          <div>
++            <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:6px">Occasion</div>
++            ${oppTable([{label:'Occasion'},{label:'Count',r:true},{label:'%',r:true}], occRows)}
++          </div>
++          <div>
++            <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:6px">Gender</div>
++            ${oppTable([{label:'Gender'},{label:'Count',r:true},{label:'%',r:true}], genRows)}
++          </div>
++        </div>
++      </div>
++    </div>
++  </div>`;
++}
++
++// ── TAB: Diagnosis ────────────────────────────────────────────────────────
++
++function oppBuildDiagnosis(dia) {
++  const ri = dia.reason_insights;
++
++  const catRows = dia.category_matrix.map(r => [
++    `<strong>${r.category}</strong>`, r.total, r.value_fmt,
++    r.design||'—', r.price||'—', r.size||'—', r.weight||'—'
++  ]);
++
++  const staffRows = dia.salesperson_stats.map(s => {
++    const ea = s.ea_offer_pct != null ? s.ea_offer_pct+'%' : '—';
++    const eaStyle = s.ea_offer_pct != null && s.ea_offer_pct < 30 
++      ? 'color:var(--red);font-weight:700' : '';
++    return [`<strong>${s.salesperson}</strong>`, s.total_nps, s.value_fmt,
++      `<span style="${eaStyle}">${ea}</span>`, s.top_reason_label];
++  });
++
++  const clusterRows = (dia.jewellery?.cluster_breakdown||[])
++    .map(c => [c.cluster, c.count, c.value_fmt]);
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      <div class="section">
++        ${oppSecTitle('D1','Root Cause')}
++        ${ri.DESIGN?.insight ? oppCallout('🎨 '+ri.DESIGN.insight,'warn') : ''}
++        ${ri.PRICE?.insight  ? oppCallout('💰 '+ri.PRICE.insight,'danger') : ''}
++        ${ri.SIZE?.insight   ? oppCallout('📏 '+ri.SIZE.insight,'warn') : ''}
++        ${oppCallout('🏪 '+dia.ea_insight,'success')}
++      </div>
++      <div class="section">
++        ${oppSecTitle('D2','Category × Reason')}
++        ${oppTable(
++          [{label:'Category'},{label:'Total',r:true},{label:'Value',r:true},
++           {label:'Design',r:true},{label:'Price',r:true},{label:'Size',r:true},{label:'Weight',r:true}],
++          catRows
++        )}
++      </div>
++      <div class="section">
++        ${oppSecTitle('D3','Salesperson')}
++        ${oppTable(
++          [{label:'Name'},{label:'NPs',r:true},{label:'Value',r:true},
++           {label:'EA%',r:true},{label:'Top Reason'}],
++          staffRows
++        )}
++        ${oppCallout('EA% = Endless Aisle offered when product unavailable. Below 30% = training gap.','info')}
++      </div>
++      ${clusterRows.length ? `
++      <div class="section">
++        ${oppSecTitle('D4','Cluster')}
++        ${oppTable([{label:'Cluster'},{label:'Count',r:true},{label:'Value',r:true}], clusterRows)}
++      </div>` : ''}
++    </div>
++  </div>`;
++}
++
++// ── TAB: Opportunity (Contact List) ──────────────────────────────────────
++
++function oppBuildOpportunity(opp) {
++  const allCards = [...opp.p1_cards, ...opp.p2_cards, ...opp.p3_cards];
++
++  const pStyles = {
++    P1: {bg:'var(--red-bg,#fceaea)', color:'var(--red,#8b2020)', label:'Call Today'},
++    P2: {bg:'var(--gold-bg,#fef8e8)', color:'#8a6010', label:'Follow Up'},
++    P3: {bg:'#f0f0f0', color:'#444', label:'When Stocked'},
++  };
++
++  const cardRows = allCards.map(c => {
++    const ps = pStyles[c.priority] || pStyles.P3;
++    return `<tr class="opp-card-row" data-priority="${c.priority}" style="cursor:pointer" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display==='none'?'table-row':'none'">
++      <td><span style="background:${ps.bg};color:${ps.color};font-size:10px;font-weight:700;padding:2px 7px;border-radius:4px">${ps.label}</span></td>
++      <td><strong>${c.customer_name}</strong>${c.competitor_flag?`<span style="color:var(--red);font-size:10px;margin-left:4px">⚑${c.competitor}</span>`:''}</td>
++      <td style="font-size:12px">${c.mobile}</td>
++      <td>${c.category}</td>
++      <td class="r" style="font-weight:700">${c.value_fmt}</td>
++    </tr>
++    <tr style="display:none;background:rgba(26,122,122,0.05)">
++      <td colspan="5" style="padding:10px 14px">
++        <div style="font-size:12px;color:var(--muted)">💬 ${c.message}</div>
++        ${c.remarks_short ? `<div style="font-size:11px;color:var(--muted);margin-top:4px;font-style:italic">📝 ${c.remarks_short}</div>`:''}
++      </td>
++    </tr>`;
++  }).join('');
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      <div class="section">
++        ${oppSecTitle('OP1','Recovery Overview')}
++        <div class="kpi-grid" style="grid-template-columns:repeat(2,1fr)">
++          ${oppKpiRed(`${opp.p1_count} customers`,'P1 — Call Today', opp.p1_value_fmt)}
++          ${oppKpiGold(`${opp.p2_count} customers`,'P2 — Follow Up', opp.p2_value_fmt)}
++          ${oppKpiGrey(`${opp.p3_count} customers`,'P3 — When Stocked', opp.p3_value_fmt)}
++          ${oppKpiBlue(`${opp.competitor_count}`,'Competitor Flagged','Needs different message')}
++        </div>
++        ${oppCallout('<strong>P1 = highest priority.</strong> Product selected. Only barrier was price. Call this week with a making charge offer.','warn')}
++      </div>
++      <div class="section">
++        ${oppSecTitle('OP2','Contact List')}
++        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">Tap any row to see suggested message</div>
++        <div class="opp-filter-bar">
++          <button class="opp-filter-btn opp-filter-p1" data-filter="P1">🔴 Call Today</button>
++          <button class="opp-filter-btn opp-filter-p2" data-filter="P2">🟡 Follow Up</button>
++          <button class="opp-filter-btn opp-filter-p3" data-filter="P3">⚪ When Stocked</button>
++          <button class="opp-filter-btn opp-filter-all active" data-filter="">All</button>
++        </div>
++        <div class="opp-filter-count" id="opp-filter-count">${allCards.length} contact${allCards.length!==1?'s':''}</div>
++        <div class="tbl-wrap"><table>
++          <thead><tr>
++            <th>Priority</th><th>Customer</th><th>Mobile</th><th>Category</th><th class="r">Value</th>
++          </tr></thead>
++          <tbody>${cardRows}</tbody>
++        </table></div>
++      </div>
++    </div>
++  </div>`;
++}
++
++// ── TAB: Stock Gaps ───────────────────────────────────────────────────────
++
++function oppBuildStockGaps(sg) {
++  const stockRows = sg.stock_now.map(s =>
++    [`<strong>${s.category}</strong>`, s.requests,
++     `<span style="color:var(--red);font-weight:700">${s.value_fmt}</span>`,
++     s.top_ask||'—']);
++
++  const repriceRows = sg.reprice.slice(0,6).map(s => [
++    `<strong>${s.category}</strong>`, s.nps, s.value_fmt,
++    s.your_amc ? s.your_amc+'%' : '—',
++    s.gap ? `<span style="color:var(--red);font-weight:700">+${s.gap}%</span>` : '—'
++  ]);
++
++  const sizeRows = sg.size_gaps.slice(0,6).map(s =>
++    [`<strong>${s.category}</strong>`, s.size, s.requests, s.value_fmt]);
++
++  const compRows = sg.comp_intel.map(c =>
++    [`<strong>${c.competitor}</strong>`, c.mentions, c.value_fmt, c.context]);
++
++  const wtRows = (sg.jewellery?.weight_demand||[]).slice(0,8).map(w =>
++    [w.bucket, w.count, `<strong>${w.value_fmt}</strong>`]);
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      <div class="section">
++        ${oppSecTitle('SG1','Stock Intelligence')}
++        ${oppCallout(sg.stock_insight,'warn')}
++      </div>
++      <div class="section">
++        ${oppSecTitle('SG2','Stock Immediately')}
++        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Unavailable, asked 2+ times</div>
++        ${oppTable([{label:'Category'},{label:'Requests',r:true},{label:'Value at Risk',r:true},{label:'Top Ask'}], stockRows)}
++      </div>
++      ${wtRows.length ? `
++      <div class="section">
++        ${oppSecTitle('SG3','Weight Demand')}
++        ${oppTable([{label:'Weight'},{label:'NPs',r:true},{label:'Value',r:true}], wtRows)}
++      </div>` : ''}
++      <div class="section">
++        ${oppSecTitle('SG4','Review Making Charges')}
++        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Market expectation: <strong>14%</strong></div>
++        ${oppTable([{label:'Category'},{label:'NPs',r:true},{label:'Value',r:true},{label:'Your AMC',r:true},{label:'Gap',r:true}], repriceRows)}
++      </div>
++      ${sizeRows.length ? `
++      <div class="section">
++        ${oppSecTitle('SG5','Size Gaps')}
++        ${oppTable([{label:'Category'},{label:'Size',r:true},{label:'Requests',r:true},{label:'Value',r:true}], sizeRows)}
++      </div>` : ''}
++      ${compRows.length ? `
++      <div class="section">
++        ${oppSecTitle('SG6','Competitor Intel')}
++        ${oppTable([{label:'Competitor'},{label:'Mentions',r:true},{label:'Value',r:true},{label:'Context'}], compRows)}
++        ${oppCallout('All mentions extracted from Remarks field automatically.','info')}
++      </div>` : ''}
++    </div>
++  </div>`;
++}
++
++// ── TAB: Trends ───────────────────────────────────────────────────────────
++
++function oppBuildTrends(tr) {
++  if (!tr.available) {
++    return `<div class="tab-scroll"><div class="page">
++      <div class="section">
++        ${oppCallout('Trends appear when 2 or more months of data are uploaded together.','info')}
++      </div>
++    </div></div>`;
++  }
++
++  // v1.4: exclude only months AFTER the current month (future-dated typos),
++  // not anything containing "2027" — that rule was written for one file.
++  const _now = new Date();
++  const nowYM = `${_now.getFullYear()}-${String(_now.getMonth()+1).padStart(2,'0')}`;
++  const validMonths  = tr.monthly.filter(m => m.month <= nowYM);
++  const futureMonths = tr.monthly.filter(m => m.month >  nowYM);
++  const futureCount  = futureMonths.reduce((s, m) => s + (m.count || 0), 0);
++  const trendRows = validMonths.map(m => [m.month, m.count, m.value_fmt]);
++  const rtRows = (tr.reason_trend||[])
++    .filter(r => r.month <= nowYM)
++    .map(r => [r.month, r.design||0, r.price||0, r.size||0, r.weight||0]);
++
++  // v1.4: month-on-month from valid months only (v1.3 compared May with a
++  // future typo month when one existed)
++  const _l2 = validMonths.slice(-2);
++  const mom = _l2.length === 2 ? {
++    from_month: _l2[0].month, to_month: _l2[1].month,
++    count_delta: _l2[1].count - _l2[0].count,
++    value_delta_fmt: oppFmt(Math.abs(_l2[1].value - _l2[0].value)),
++    direction: _l2[1].count > _l2[0].count ? 'worse' : 'better',
++  } : null;
++  const momHtml = mom
++    ? oppCallout(mom.count_delta === 0
++        ? `➖ <strong>${mom.from_month} → ${mom.to_month}:</strong> NP count unchanged. Value delta: ${mom.value_delta_fmt}.`
++        : `${mom.direction==='worse'?'📈':'📉'} <strong>${mom.from_month} → ${mom.to_month}:</strong> NP count ${mom.direction==='worse'?'increased':'decreased'} by ${Math.abs(mom.count_delta)}. Value delta: ${mom.value_delta_fmt}.`,
++        mom.direction==='worse'?'warn':'success')
++    : '';
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      <div class="section">
++        ${oppSecTitle('T1','Monthly Trend')}
++        ${momHtml}
++        ${oppTable([{label:'Month'},{label:'NP Count',r:true},{label:'Value at Stake',r:true}], trendRows)}
++        ${futureCount ? oppCallout(`${futureCount} record${futureCount>1?'s':''} dated in the future (${futureMonths.map(m=>m.month).join(', ')}) — likely a data-entry typo, excluded from this table.`,'warn') : ''}
++      </div>
++      ${rtRows.length ? `
++      <div class="section">
++        ${oppSecTitle('T2','Reason Mix by Month')}
++        ${oppTable([{label:'Month'},{label:'Design',r:true},{label:'Price',r:true},{label:'Size',r:true},{label:'Weight',r:true}], rtRows)}
++      </div>` : ''}
++    </div>
++  </div>`;
++}
++
++// ── OPPORTUNITY CONTACT FILTER (v1.2) ──────────────────────────────────────
++// Mirrors the web view's filterByPriority(): tap a priority pill to show
++// only Call Today (P1) / Follow Up (P2) / When Stocked (P3) / All.
++function initOppFilterDelegation() {
++  const panel = document.getElementById('opp-contacts');
++  if (!panel) return;
++
++  panel.addEventListener('click', function(e) {
++    const btn = e.target.closest('.opp-filter-btn');
++    if (!btn) return;
++
++    const filter = btn.dataset.filter; // '', 'P1', 'P2', 'P3'
++
++    panel.querySelectorAll('.opp-filter-btn').forEach(b => b.classList.remove('active'));
++    btn.classList.add('active');
++
++    const rows = panel.querySelectorAll('.opp-card-row');
++    let shown = 0;
++    rows.forEach(row => {
++      const match = !filter || row.dataset.priority === filter;
++      row.style.display = match ? '' : 'none';
++      // Collapse any open message drawer when filtering
++      const detail = row.nextElementSibling;
++      if (detail) detail.style.display = 'none';
++      if (match) shown++;
++    });
++
++    const countEl = document.getElementById('opp-filter-count');
++    if (countEl) countEl.textContent = shown + ' contact' + (shown !== 1 ? 's' : '');
++  });
++}
++
++// ── MAIN ENTRY POINT ──────────────────────────────────────────────────────
++
++/**
++ * Render Opportunity Report into PWA's existing tab system.
++ * Adds 5 new tab buttons and 5 new tab panels to the existing DOM.
++ * Uses same CSS classes as POS report — zero new styles needed.
++ * Toggle button in topbar switches which set of tabs is visible.
++ *
++ * @param {Object} results - from analysis_opp_v1.1.js runAll()
++ * @param {string} storeName
++ */
++function renderOppReportPWA(results, storeName) {
++  const { overview: ov, diagnosis: dia, opportunity: opp,
++          stock_gaps: sg, trends: tr } = results;
++
++  // ── 1: Add Opportunity tab buttons to the tab bar ──────────────
++  const tabBar = document.querySelector('.tab-bar');
++  if (!tabBar) { console.error('[OPP PWA] tab-bar not found'); return; }
++
++  // Remove any old opp tabs
++  tabBar.querySelectorAll('[data-report="opp"]').forEach(b => b.remove());
++
++  const oppTabs = [
++    { id:'opp-overview',   icon:'🎯', label:'Overview'     },
++    { id:'opp-diagnosis',  icon:'🔍', label:'Diagnosis'    },
++    { id:'opp-contacts',   icon:'📞', label:'Opportunity'  },
++    { id:'opp-stock',      icon:'📦', label:'Stock Gaps'   },
++    { id:'opp-trends',     icon:'📈', label:'Trends'       },
++  ];
++
++  oppTabs.forEach(t => {
++    const btn = document.createElement('button');
++    btn.className = 'tab-btn';
++    btn.setAttribute('data-tab', t.id);
++    btn.setAttribute('data-report', 'opp');
++    btn.innerHTML = `<span class="tab-icon">${t.icon}</span><span class="tab-label">${t.label}</span>`;
++    btn.style.display = 'none'; // hidden until Opp view active
++
++    // ── v1.1 FIX ──────────────────────────────────────────────
++    // This button is created AFTER renderer.js's initTabs() already ran
++    // at page load, so it was never in the querySelectorAll('.tab-btn')
++    // list that got a listener. Wire it here, directly, at creation time.
++    // Reuses the same generic switchTab() the POS tabs use — no new
++    // tab-switching logic, no risk of divergent behaviour between report
++    // types.
++    btn.addEventListener('click', function () {
++      if (window.Renderer && typeof window.Renderer.switchTab === 'function') {
++        window.Renderer.switchTab(t.id);
++      } else {
++        console.error('[OPP PWA] window.Renderer.switchTab not available — cannot switch to', t.id);
++      }
++    });
++    // ─────────────────────────────────────────────────────────
++
++    tabBar.appendChild(btn);
++  });
++
++  // ── 2: Add Opportunity tab panels to tab-panels div ────────────
++  const tabPanels = document.querySelector('.tab-panels');
++  if (!tabPanels) { console.error('[OPP PWA] tab-panels not found'); return; }
++
++  // Remove old opp panels
++  tabPanels.querySelectorAll('[data-report="opp"]').forEach(p => p.remove());
++
++  const panelContent = {
++    'opp-overview':  oppBuildOverview(ov, results),
++    'opp-diagnosis': oppBuildDiagnosis(dia),
++    'opp-contacts':  oppBuildOpportunity(opp),
++    'opp-stock':     oppBuildStockGaps(sg),
++    'opp-trends':    oppBuildTrends(tr),
++  };
++
++  Object.entries(panelContent).forEach(([id, content]) => {
++    const panel = document.createElement('div');
++    panel.className = 'tab-panel';
++    panel.id = id;
++    panel.setAttribute('data-report', 'opp');
++    panel.innerHTML = content;
++    tabPanels.appendChild(panel);
++  });
++
++  // v1.2: wire up the Call Today / Follow Up / When Stocked / All filter
++  // buttons on the Opportunity contact list — new panel each render, so
++  // this must run after the panels above are appended.
++  initOppFilterDelegation();
++  initOppTodayDelegation();   // v1.4
++
++  console.log('[OPP PWA v1.4] Rendered:', ov.total_footfalls, 'records,',
++    oppTabs.length, 'tabs added, click listeners attached, contact filter wired');
++}
++
++// Export
++if (typeof module !== 'undefined' && module.exports) {
++  module.exports = { renderOppReportPWA };
++}
+diff --git a/engine/renderer_opp_pwa_v1.5.js b/engine/renderer_opp_pwa_v1.5.js
+new file mode 100644
+index 0000000..79bf5e6
+--- /dev/null
++++ b/engine/renderer_opp_pwa_v1.5.js
+@@ -0,0 +1,558 @@
++/**
++ * StoreIntel — Opportunity Report PWA Renderer
++ * Version: renderer_opp_pwa_v1.5.js
++ * Date:    2026-12-02
++ *
++ * v1.5 CHANGE FROM v1.4:
++ *   The "O0 · Today" section (v1.4) is REMOVED at the owner's request —
++ *   the Overview tab is back to the v1.3 layout (O1 Summary, O2 Why They
++ *   Left, O3 Visit Profile). v1.4 stays in the repo history for reference.
++ *   KEPT from v1.4 (accuracy fixes, not layout):
++ *     - Trends: only months AFTER the current month are excluded, with a
++ *       real count — no hardcoded "2027" filter / "April 2027" note.
++ *     - Month-on-month compares valid months only; "unchanged" when equal.
++ *
++ * v1.3 CHANGE FROM v1.2:
++ *   Colors matched to the actual web view reference (not invented) —
++ *   the flat single-teal accent across every KPI card read as "sober."
++ *   Added oppKpiGreen/oppKpiBlue/oppKpiGold/oppKpiGrey helpers so each
++ *   stat carries its own semantic color, same logic the web view
++ *   already uses (red=urgent/P1, gold=follow-up/P2, grey=P3, green=
++ *   recoverable/positive, blue=informational), with brighter variants
++ *   (--teal-light, --green-light, --blue-light, --orange-light) so
++ *   text stays readable on the PWA's dark navy background — the web
++ *   view's hex values were tuned for a light cream page and would be
++ *   low-contrast used as-is on dark.
++ *
++ * v1.2 CHANGE FROM v1.1:
++ *   Added the priority filter bar to the Opportunity tab (OP2 — Contact
++ *   List), matching the web view's "🔴 Call Today / 🟡 Follow Up /
++ *   ⚪ When Stocked / All" buttons — this existed on desktop but was
++ *   missing from the PWA. Each contact row now carries a data-priority
++ *   attribute; a delegated click handler on the panel filters rows and
++ *   updates the visible count, same behaviour as the web view's
++ *   filterByPriority().
++ *
++ * v1.1 CHANGE FROM v1.0:
++ *   Root cause of "Opportunity tabs don't respond to tap" — the 5 dynamically
++ *   created tab buttons were appended to .tab-bar but NEVER given a click
++ *   listener. renderer.js's initTabs() only binds listeners to buttons that
++ *   exist at page load, and this file's own forEach loop that builds the
++ *   buttons also never called addEventListener. Net result: buttons existed
++ *   visually, taps did nothing, no error thrown anywhere.
++ *   FIX: each opp tab button now gets its own click listener at creation
++ *   time, calling window.Renderer.switchTab(...) — the same generic
++ *   switcher POS tabs use. No changes needed to renderer.js.
++ *
++ * Renders Opportunity Report using NATIVE PWA tab system.
++ * Same CSS classes as POS report. No separate DOM. No style injection.
++ *
++ * The existing tab-bar gets a second set of buttons (data-report="opp").
++ * The existing tab-panels div gets 5 new panels (data-report="opp").
++ * Toggle button in topbar switches which set is visible.
++ *
++ * Entry point: renderOppReportPWA(results, storeName)
++ */
++
++'use strict';
++
++// ── Helpers (same patterns as POS renderer) ───────────────────────────────
++
++function oppFmt(val) {
++  if (!val || isNaN(val)) return '—';
++  if (val >= 10000000) return `₹${(val/10000000).toFixed(2)}Cr`;
++  if (val >= 100000)   return `₹${(val/100000).toFixed(2)}L`;
++  if (val >= 1000)     return `₹${(val/1000).toFixed(1)}K`;
++  return `₹${Math.round(val).toLocaleString('en-IN')}`;
++}
++
++function oppKpi(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--teal,#1A7A7A)">
++    <div class="kpi-val" style="color:var(--teal-light,#4ABFBF)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiRed(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--red,#c0392b)">
++    <div class="kpi-val" style="color:var(--red,#c0392b)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiGreen(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--green,#1a6b45)">
++    <div class="kpi-val" style="color:var(--green-light,#4CAF7D)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiBlue(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--blue,#1a4a8b)">
++    <div class="kpi-val" style="color:var(--blue-light,#6FA8E0)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiGold(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--amber,#c9973a)">
++    <div class="kpi-val" style="color:var(--amber-light,#e0b86a)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppKpiGrey(val, label, sub) {
++  return `<div class="kpi" style="border-left:3px solid var(--grey,#8a9ab0)">
++    <div class="kpi-val" style="color:var(--white,#f5f0e8)">${val}</div>
++    <div class="kpi-lbl">${label}</div>
++    ${sub ? `<div style="font-size:11px;color:var(--muted,#6b7280);margin-top:2px">${sub}</div>` : ''}
++  </div>`;
++}
++
++function oppSecTitle(code, title) {
++  return `<div class="sec-title">
++    <span class="sec-num" style="background:var(--teal,#1A7A7A)">${code}</span>${title}
++  </div>`;
++}
++
++function oppCallout(text, type) {
++  return `<div class="callout ${type}">${text}</div>`;
++}
++
++function oppBar(label, val, maxVal, fmtVal, color) {
++  const pct = maxVal > 0 ? Math.min((val/maxVal)*100, 100) : 0;
++  return `<div class="bar-row">
++    <div class="bar-lbl">${label}</div>
++    <div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(0)}%;background:${color||'var(--teal,#1A7A7A)'}"></div></div>
++    <div style="width:80px;text-align:right;font-size:12px;color:var(--muted,#888)">${fmtVal}</div>
++  </div>`;
++}
++
++function oppTable(headers, rows) {
++  const ths = headers.map(h => `<th${h.r?' class="r"':''}>${h.label}</th>`).join('');
++  const trs = rows.map(r => '<tr>' + r.map((c,i) => 
++    `<td${headers[i]?.r?' class="r"':''}>${c}</td>`).join('') + '</tr>').join('');
++  return `<div class="tbl-wrap"><table>
++    <thead><tr>${ths}</tr></thead>
++    <tbody>${trs}</tbody>
++  </table></div>`;
++}
++
++
++// ── TAB: Overview ─────────────────────────────────────────────────────────
++
++function oppBuildOverview(ov) {
++  const reasonCols = {
++    DESIGN:'var(--teal-light,#4ABFBF)', PRICE:'var(--red,#c0392b)',
++    SIZE:'var(--green-light,#4CAF7D)', WEIGHT:'var(--orange-light,#E29A56)', OTHER:'#888'
++  };
++  const maxVal = Math.max(...ov.reason_split.filter(r=>r.count>0).map(r=>r.value), 1);
++  const bars = ov.reason_split.filter(r=>r.count>0).map(r =>
++    oppBar(`${r.label} (${r.count})`, r.value, maxVal, r.value_fmt, reasonCols[r.reason])
++  ).join('');
++
++  const occRows = Object.entries(ov.occasion_counts||{})
++    .sort((a,b)=>b[1]-a[1])
++    .map(([k,v]) => [k, v, Math.round(v/ov.total_footfalls*100)+'%']);
++
++  const genRows = Object.entries(ov.gender_counts||{})
++    .sort((a,b)=>b[1]-a[1])
++    .map(([k,v]) => [k, v, Math.round(v/ov.total_footfalls*100)+'%']);
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      <div class="section">
++        ${oppSecTitle('O1','Summary')}
++        <div class="kpi-grid" style="grid-template-columns:repeat(2,1fr)">
++          ${oppKpi(ov.total_footfalls, 'Total Footfalls', ov.period_label)}
++          ${oppKpiRed(ov.total_value_fmt, 'Value at Stake', 'Total revenue at risk')}
++          ${oppKpiBlue(ov.avg_value_fmt, 'Avg per Footfall', '')}
++          ${oppKpiGreen(`${ov.recoverable_count} (${ov.recoverable_pct}%)`, 'Recoverable', 'Product was shown')}
++          ${oppKpiRed(`${ov.p1_count} customers`, 'Call Today (P1)', ov.p1_value_fmt)}
++        </div>
++        ${oppCallout('<strong>'+ov.insight+'</strong>', 'warn')}
++      </div>
++      <div class="section">
++        ${oppSecTitle('O2','Why They Left')}
++        ${bars}
++      </div>
++      <div class="section">
++        ${oppSecTitle('O3','Visit Profile')}
++        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
++          <div>
++            <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:6px">Occasion</div>
++            ${oppTable([{label:'Occasion'},{label:'Count',r:true},{label:'%',r:true}], occRows)}
++          </div>
++          <div>
++            <div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;margin-bottom:6px">Gender</div>
++            ${oppTable([{label:'Gender'},{label:'Count',r:true},{label:'%',r:true}], genRows)}
++          </div>
++        </div>
++      </div>
++    </div>
++  </div>`;
++}
++
++// ── TAB: Diagnosis ────────────────────────────────────────────────────────
++
++function oppBuildDiagnosis(dia) {
++  const ri = dia.reason_insights;
++
++  const catRows = dia.category_matrix.map(r => [
++    `<strong>${r.category}</strong>`, r.total, r.value_fmt,
++    r.design||'—', r.price||'—', r.size||'—', r.weight||'—'
++  ]);
++
++  const staffRows = dia.salesperson_stats.map(s => {
++    const ea = s.ea_offer_pct != null ? s.ea_offer_pct+'%' : '—';
++    const eaStyle = s.ea_offer_pct != null && s.ea_offer_pct < 30 
++      ? 'color:var(--red);font-weight:700' : '';
++    return [`<strong>${s.salesperson}</strong>`, s.total_nps, s.value_fmt,
++      `<span style="${eaStyle}">${ea}</span>`, s.top_reason_label];
++  });
++
++  const clusterRows = (dia.jewellery?.cluster_breakdown||[])
++    .map(c => [c.cluster, c.count, c.value_fmt]);
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      <div class="section">
++        ${oppSecTitle('D1','Root Cause')}
++        ${ri.DESIGN?.insight ? oppCallout('🎨 '+ri.DESIGN.insight,'warn') : ''}
++        ${ri.PRICE?.insight  ? oppCallout('💰 '+ri.PRICE.insight,'danger') : ''}
++        ${ri.SIZE?.insight   ? oppCallout('📏 '+ri.SIZE.insight,'warn') : ''}
++        ${oppCallout('🏪 '+dia.ea_insight,'success')}
++      </div>
++      <div class="section">
++        ${oppSecTitle('D2','Category × Reason')}
++        ${oppTable(
++          [{label:'Category'},{label:'Total',r:true},{label:'Value',r:true},
++           {label:'Design',r:true},{label:'Price',r:true},{label:'Size',r:true},{label:'Weight',r:true}],
++          catRows
++        )}
++      </div>
++      <div class="section">
++        ${oppSecTitle('D3','Salesperson')}
++        ${oppTable(
++          [{label:'Name'},{label:'NPs',r:true},{label:'Value',r:true},
++           {label:'EA%',r:true},{label:'Top Reason'}],
++          staffRows
++        )}
++        ${oppCallout('EA% = Endless Aisle offered when product unavailable. Below 30% = training gap.','info')}
++      </div>
++      ${clusterRows.length ? `
++      <div class="section">
++        ${oppSecTitle('D4','Cluster')}
++        ${oppTable([{label:'Cluster'},{label:'Count',r:true},{label:'Value',r:true}], clusterRows)}
++      </div>` : ''}
++    </div>
++  </div>`;
++}
++
++// ── TAB: Opportunity (Contact List) ──────────────────────────────────────
++
++function oppBuildOpportunity(opp) {
++  const allCards = [...opp.p1_cards, ...opp.p2_cards, ...opp.p3_cards];
++
++  const pStyles = {
++    P1: {bg:'var(--red-bg,#fceaea)', color:'var(--red,#8b2020)', label:'Call Today'},
++    P2: {bg:'var(--gold-bg,#fef8e8)', color:'#8a6010', label:'Follow Up'},
++    P3: {bg:'#f0f0f0', color:'#444', label:'When Stocked'},
++  };
++
++  const cardRows = allCards.map(c => {
++    const ps = pStyles[c.priority] || pStyles.P3;
++    return `<tr class="opp-card-row" data-priority="${c.priority}" style="cursor:pointer" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display==='none'?'table-row':'none'">
++      <td><span style="background:${ps.bg};color:${ps.color};font-size:10px;font-weight:700;padding:2px 7px;border-radius:4px">${ps.label}</span></td>
++      <td><strong>${c.customer_name}</strong>${c.competitor_flag?`<span style="color:var(--red);font-size:10px;margin-left:4px">⚑${c.competitor}</span>`:''}</td>
++      <td style="font-size:12px">${c.mobile}</td>
++      <td>${c.category}</td>
++      <td class="r" style="font-weight:700">${c.value_fmt}</td>
++    </tr>
++    <tr style="display:none;background:rgba(26,122,122,0.05)">
++      <td colspan="5" style="padding:10px 14px">
++        <div style="font-size:12px;color:var(--muted)">💬 ${c.message}</div>
++        ${c.remarks_short ? `<div style="font-size:11px;color:var(--muted);margin-top:4px;font-style:italic">📝 ${c.remarks_short}</div>`:''}
++      </td>
++    </tr>`;
++  }).join('');
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      <div class="section">
++        ${oppSecTitle('OP1','Recovery Overview')}
++        <div class="kpi-grid" style="grid-template-columns:repeat(2,1fr)">
++          ${oppKpiRed(`${opp.p1_count} customers`,'P1 — Call Today', opp.p1_value_fmt)}
++          ${oppKpiGold(`${opp.p2_count} customers`,'P2 — Follow Up', opp.p2_value_fmt)}
++          ${oppKpiGrey(`${opp.p3_count} customers`,'P3 — When Stocked', opp.p3_value_fmt)}
++          ${oppKpiBlue(`${opp.competitor_count}`,'Competitor Flagged','Needs different message')}
++        </div>
++        ${oppCallout('<strong>P1 = highest priority.</strong> Product selected. Only barrier was price. Call this week with a making charge offer.','warn')}
++      </div>
++      <div class="section">
++        ${oppSecTitle('OP2','Contact List')}
++        <div style="font-size:12px;color:var(--muted);margin-bottom:8px">Tap any row to see suggested message</div>
++        <div class="opp-filter-bar">
++          <button class="opp-filter-btn opp-filter-p1" data-filter="P1">🔴 Call Today</button>
++          <button class="opp-filter-btn opp-filter-p2" data-filter="P2">🟡 Follow Up</button>
++          <button class="opp-filter-btn opp-filter-p3" data-filter="P3">⚪ When Stocked</button>
++          <button class="opp-filter-btn opp-filter-all active" data-filter="">All</button>
++        </div>
++        <div class="opp-filter-count" id="opp-filter-count">${allCards.length} contact${allCards.length!==1?'s':''}</div>
++        <div class="tbl-wrap"><table>
++          <thead><tr>
++            <th>Priority</th><th>Customer</th><th>Mobile</th><th>Category</th><th class="r">Value</th>
++          </tr></thead>
++          <tbody>${cardRows}</tbody>
++        </table></div>
++      </div>
++    </div>
++  </div>`;
++}
++
++// ── TAB: Stock Gaps ───────────────────────────────────────────────────────
++
++function oppBuildStockGaps(sg) {
++  const stockRows = sg.stock_now.map(s =>
++    [`<strong>${s.category}</strong>`, s.requests,
++     `<span style="color:var(--red);font-weight:700">${s.value_fmt}</span>`,
++     s.top_ask||'—']);
++
++  const repriceRows = sg.reprice.slice(0,6).map(s => [
++    `<strong>${s.category}</strong>`, s.nps, s.value_fmt,
++    s.your_amc ? s.your_amc+'%' : '—',
++    s.gap ? `<span style="color:var(--red);font-weight:700">+${s.gap}%</span>` : '—'
++  ]);
++
++  const sizeRows = sg.size_gaps.slice(0,6).map(s =>
++    [`<strong>${s.category}</strong>`, s.size, s.requests, s.value_fmt]);
++
++  const compRows = sg.comp_intel.map(c =>
++    [`<strong>${c.competitor}</strong>`, c.mentions, c.value_fmt, c.context]);
++
++  const wtRows = (sg.jewellery?.weight_demand||[]).slice(0,8).map(w =>
++    [w.bucket, w.count, `<strong>${w.value_fmt}</strong>`]);
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      <div class="section">
++        ${oppSecTitle('SG1','Stock Intelligence')}
++        ${oppCallout(sg.stock_insight,'warn')}
++      </div>
++      <div class="section">
++        ${oppSecTitle('SG2','Stock Immediately')}
++        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Unavailable, asked 2+ times</div>
++        ${oppTable([{label:'Category'},{label:'Requests',r:true},{label:'Value at Risk',r:true},{label:'Top Ask'}], stockRows)}
++      </div>
++      ${wtRows.length ? `
++      <div class="section">
++        ${oppSecTitle('SG3','Weight Demand')}
++        ${oppTable([{label:'Weight'},{label:'NPs',r:true},{label:'Value',r:true}], wtRows)}
++      </div>` : ''}
++      <div class="section">
++        ${oppSecTitle('SG4','Review Making Charges')}
++        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Market expectation: <strong>14%</strong></div>
++        ${oppTable([{label:'Category'},{label:'NPs',r:true},{label:'Value',r:true},{label:'Your AMC',r:true},{label:'Gap',r:true}], repriceRows)}
++      </div>
++      ${sizeRows.length ? `
++      <div class="section">
++        ${oppSecTitle('SG5','Size Gaps')}
++        ${oppTable([{label:'Category'},{label:'Size',r:true},{label:'Requests',r:true},{label:'Value',r:true}], sizeRows)}
++      </div>` : ''}
++      ${compRows.length ? `
++      <div class="section">
++        ${oppSecTitle('SG6','Competitor Intel')}
++        ${oppTable([{label:'Competitor'},{label:'Mentions',r:true},{label:'Value',r:true},{label:'Context'}], compRows)}
++        ${oppCallout('All mentions extracted from Remarks field automatically.','info')}
++      </div>` : ''}
++    </div>
++  </div>`;
++}
++
++// ── TAB: Trends ───────────────────────────────────────────────────────────
++
++function oppBuildTrends(tr) {
++  if (!tr.available) {
++    return `<div class="tab-scroll"><div class="page">
++      <div class="section">
++        ${oppCallout('Trends appear when 2 or more months of data are uploaded together.','info')}
++      </div>
++    </div></div>`;
++  }
++
++  // v1.4: exclude only months AFTER the current month (future-dated typos),
++  // not anything containing "2027" — that rule was written for one file.
++  const _now = new Date();
++  const nowYM = `${_now.getFullYear()}-${String(_now.getMonth()+1).padStart(2,'0')}`;
++  const validMonths  = tr.monthly.filter(m => m.month <= nowYM);
++  const futureMonths = tr.monthly.filter(m => m.month >  nowYM);
++  const futureCount  = futureMonths.reduce((s, m) => s + (m.count || 0), 0);
++  const trendRows = validMonths.map(m => [m.month, m.count, m.value_fmt]);
++  const rtRows = (tr.reason_trend||[])
++    .filter(r => r.month <= nowYM)
++    .map(r => [r.month, r.design||0, r.price||0, r.size||0, r.weight||0]);
++
++  // v1.4: month-on-month from valid months only (v1.3 compared May with a
++  // future typo month when one existed)
++  const _l2 = validMonths.slice(-2);
++  const mom = _l2.length === 2 ? {
++    from_month: _l2[0].month, to_month: _l2[1].month,
++    count_delta: _l2[1].count - _l2[0].count,
++    value_delta_fmt: oppFmt(Math.abs(_l2[1].value - _l2[0].value)),
++    direction: _l2[1].count > _l2[0].count ? 'worse' : 'better',
++  } : null;
++  const momHtml = mom
++    ? oppCallout(mom.count_delta === 0
++        ? `➖ <strong>${mom.from_month} → ${mom.to_month}:</strong> NP count unchanged. Value delta: ${mom.value_delta_fmt}.`
++        : `${mom.direction==='worse'?'📈':'📉'} <strong>${mom.from_month} → ${mom.to_month}:</strong> NP count ${mom.direction==='worse'?'increased':'decreased'} by ${Math.abs(mom.count_delta)}. Value delta: ${mom.value_delta_fmt}.`,
++        mom.direction==='worse'?'warn':'success')
++    : '';
++
++  return `<div class="tab-scroll">
++    <div class="page">
++      <div class="section">
++        ${oppSecTitle('T1','Monthly Trend')}
++        ${momHtml}
++        ${oppTable([{label:'Month'},{label:'NP Count',r:true},{label:'Value at Stake',r:true}], trendRows)}
++        ${futureCount ? oppCallout(`${futureCount} record${futureCount>1?'s':''} dated in the future (${futureMonths.map(m=>m.month).join(', ')}) — likely a data-entry typo, excluded from this table.`,'warn') : ''}
++      </div>
++      ${rtRows.length ? `
++      <div class="section">
++        ${oppSecTitle('T2','Reason Mix by Month')}
++        ${oppTable([{label:'Month'},{label:'Design',r:true},{label:'Price',r:true},{label:'Size',r:true},{label:'Weight',r:true}], rtRows)}
++      </div>` : ''}
++    </div>
++  </div>`;
++}
++
++// ── OPPORTUNITY CONTACT FILTER (v1.2) ──────────────────────────────────────
++// Mirrors the web view's filterByPriority(): tap a priority pill to show
++// only Call Today (P1) / Follow Up (P2) / When Stocked (P3) / All.
++function initOppFilterDelegation() {
++  const panel = document.getElementById('opp-contacts');
++  if (!panel) return;
++
++  panel.addEventListener('click', function(e) {
++    const btn = e.target.closest('.opp-filter-btn');
++    if (!btn) return;
++
++    const filter = btn.dataset.filter; // '', 'P1', 'P2', 'P3'
++
++    panel.querySelectorAll('.opp-filter-btn').forEach(b => b.classList.remove('active'));
++    btn.classList.add('active');
++
++    const rows = panel.querySelectorAll('.opp-card-row');
++    let shown = 0;
++    rows.forEach(row => {
++      const match = !filter || row.dataset.priority === filter;
++      row.style.display = match ? '' : 'none';
++      // Collapse any open message drawer when filtering
++      const detail = row.nextElementSibling;
++      if (detail) detail.style.display = 'none';
++      if (match) shown++;
++    });
++
++    const countEl = document.getElementById('opp-filter-count');
++    if (countEl) countEl.textContent = shown + ' contact' + (shown !== 1 ? 's' : '');
++  });
++}
++
++// ── MAIN ENTRY POINT ──────────────────────────────────────────────────────
++
++/**
++ * Render Opportunity Report into PWA's existing tab system.
++ * Adds 5 new tab buttons and 5 new tab panels to the existing DOM.
++ * Uses same CSS classes as POS report — zero new styles needed.
++ * Toggle button in topbar switches which set of tabs is visible.
++ *
++ * @param {Object} results - from analysis_opp_v1.1.js runAll()
++ * @param {string} storeName
++ */
++function renderOppReportPWA(results, storeName) {
++  const { overview: ov, diagnosis: dia, opportunity: opp,
++          stock_gaps: sg, trends: tr } = results;
++
++  // ── 1: Add Opportunity tab buttons to the tab bar ──────────────
++  const tabBar = document.querySelector('.tab-bar');
++  if (!tabBar) { console.error('[OPP PWA] tab-bar not found'); return; }
++
++  // Remove any old opp tabs
++  tabBar.querySelectorAll('[data-report="opp"]').forEach(b => b.remove());
++
++  const oppTabs = [
++    { id:'opp-overview',   icon:'🎯', label:'Overview'     },
++    { id:'opp-diagnosis',  icon:'🔍', label:'Diagnosis'    },
++    { id:'opp-contacts',   icon:'📞', label:'Opportunity'  },
++    { id:'opp-stock',      icon:'📦', label:'Stock Gaps'   },
++    { id:'opp-trends',     icon:'📈', label:'Trends'       },
++  ];
++
++  oppTabs.forEach(t => {
++    const btn = document.createElement('button');
++    btn.className = 'tab-btn';
++    btn.setAttribute('data-tab', t.id);
++    btn.setAttribute('data-report', 'opp');
++    btn.innerHTML = `<span class="tab-icon">${t.icon}</span><span class="tab-label">${t.label}</span>`;
++    btn.style.display = 'none'; // hidden until Opp view active
++
++    // ── v1.1 FIX ──────────────────────────────────────────────
++    // This button is created AFTER renderer.js's initTabs() already ran
++    // at page load, so it was never in the querySelectorAll('.tab-btn')
++    // list that got a listener. Wire it here, directly, at creation time.
++    // Reuses the same generic switchTab() the POS tabs use — no new
++    // tab-switching logic, no risk of divergent behaviour between report
++    // types.
++    btn.addEventListener('click', function () {
++      if (window.Renderer && typeof window.Renderer.switchTab === 'function') {
++        window.Renderer.switchTab(t.id);
++      } else {
++        console.error('[OPP PWA] window.Renderer.switchTab not available — cannot switch to', t.id);
++      }
++    });
++    // ─────────────────────────────────────────────────────────
++
++    tabBar.appendChild(btn);
++  });
++
++  // ── 2: Add Opportunity tab panels to tab-panels div ────────────
++  const tabPanels = document.querySelector('.tab-panels');
++  if (!tabPanels) { console.error('[OPP PWA] tab-panels not found'); return; }
++
++  // Remove old opp panels
++  tabPanels.querySelectorAll('[data-report="opp"]').forEach(p => p.remove());
++
++  const panelContent = {
++    'opp-overview':  oppBuildOverview(ov),
++    'opp-diagnosis': oppBuildDiagnosis(dia),
++    'opp-contacts':  oppBuildOpportunity(opp),
++    'opp-stock':     oppBuildStockGaps(sg),
++    'opp-trends':    oppBuildTrends(tr),
++  };
++
++  Object.entries(panelContent).forEach(([id, content]) => {
++    const panel = document.createElement('div');
++    panel.className = 'tab-panel';
++    panel.id = id;
++    panel.setAttribute('data-report', 'opp');
++    panel.innerHTML = content;
++    tabPanels.appendChild(panel);
++  });
++
++  // v1.2: wire up the Call Today / Follow Up / When Stocked / All filter
++  // buttons on the Opportunity contact list — new panel each render, so
++  // this must run after the panels above are appended.
++  initOppFilterDelegation();
++
++  console.log('[OPP PWA v1.5] Rendered:', ov.total_footfalls, 'records,',
++    oppTabs.length, 'tabs added, click listeners attached, contact filter wired');
++}
++
++// Export
++if (typeof module !== 'undefined' && module.exports) {
++  module.exports = { renderOppReportPWA };
++}
+diff --git a/index.html b/index.html
+index 64f13d3..9ad3932 100644
+--- a/index.html
++++ b/index.html
+@@ -74,48 +74,13 @@
+       </div>
+     </div>
+ 
+-    <!-- Step 2: Upload mapping file -->
+-    <div class="setup-step">
+-      <div class="setup-step-num">2</div>
+-      <div class="setup-step-body">
+-        <div class="setup-step-title">Upload your column mapping file</div>
+-        <div class="setup-step-hint">
+-          This is the <strong>StoreIntel_Column_Mapping_Template.xlsx</strong>
+-          you filled in for your desktop setup. WhatsApp it to yourself and pick it here.
+-        </div>
+-        <div class="upload-zone small" id="mapping-upload-zone">
+-          <input type="file" id="mapping-file-input" accept=".xlsx,.xls">
+-          <div class="upload-icon" style="font-size:24px">📋</div>
+-          <div class="upload-zone-text">Tap to pick mapping file</div>
+-          <div class="file-name hidden" id="mapping-file-name"></div>
+-        </div>
+-      </div>
+-    </div>
+-
+-    <!-- Step 3: Opportunity mapping (optional) -->
+-    <div class="setup-step" id="opp-setup-step">
+-      <div class="setup-step-num" style="background:var(--teal,#1A7A7A)">3</div>
+-      <div class="setup-step-body">
+-        <div class="setup-step-title">
+-          Opportunity Register mapping
+-          <span style="font-size:11px;font-weight:400;color:var(--grey);margin-left:6px">optional</span>
+-        </div>
+-        <div class="setup-step-hint">
+-          If your staff records no-purchase visits, upload the
+-          <strong>StoreIntel_Opportunity_Mapping_Template.xlsx</strong> here.
+-          Skip if you don't have an NP register.
+-        </div>
+-        <div class="upload-zone small" id="opp-mapping-upload-zone">
+-          <input type="file" id="opp-mapping-file-input" accept=".xlsx,.xls">
+-          <div class="upload-icon" style="font-size:24px">📋</div>
+-          <div class="upload-zone-text">Tap to pick Opportunity mapping file</div>
+-          <div class="file-name hidden" id="opp-mapping-file-name" style="white-space:normal;word-break:break-word;overflow-wrap:break-word;overflow:visible;text-overflow:clip;font-size:11px;line-height:1.5;max-width:100%"></div>
+-        </div>
+-      </div>
+-    </div>
++    <p class="setup-step-hint" style="text-align:center;margin:4px 8px 0">
++      Next you'll see one page where you can add your sales file,
++      your no-purchase (NP) register, or both.
++    </p>
+ 
+     <button class="btn btn-primary mt-16" id="btn-setup-continue" disabled>
+-      Read Mapping & Continue →
++      Continue →
+     </button>
+ 
+     <p class="text-sm text-grey mt-8" style="text-align:center">
+@@ -199,109 +164,74 @@
+         <div class="store-card-name" id="home-store-name"></div>
+         <div class="store-card-status">
+           <span class="status-dot online" style="display:inline-block"></span>
+-          <span id="home-mapping-status">Mapping ready</span>
++          <span id="home-store-status">Ready to upload</span>
+         </div>
+       </div>
+       <button class="store-card-reset" id="btn-reset-store" title="Change store">✎</button>
+     </div>
+ 
+-    <!-- Mapped fields summary (collapsed) -->
+-    <div class="mapping-summary" id="mapping-summary">
+-      <div class="mapping-summary-title" id="btn-toggle-mapping">
+-        View column mapping ▾
+-      </div>
+-      <div class="mapping-summary-rows hidden" id="mapping-summary-rows">
+-        <!-- populated by JS -->
+-      </div>
+-      <button class="btn-update-mapping" id="btn-update-mapping">
+-        📋 Update mapping file
+-      </button>
+-    </div>
++    <!-- ══ v64: ONE PAGE, TWO CARDS — upload either one or both ══ -->
++    <div class="section-label">Add one file or both</div>
+ 
+-    <!-- ── STEP 1: POS file upload ─────────────────────────── -->
+-    <div class="section-label">Step 1 — This month's sales export</div>
++    <!-- ── CARD 1: SALES (POS) ─────────────────────────────── -->
++    <div class="rcard rcard-sales" id="card-sales">
++      <div class="rcard-head">
++        <span class="rcard-icon">📊</span>
++        <div class="rcard-titles">
++          <div class="rcard-title">Sales Report</div>
++          <div class="rcard-sub">Your POS / billing export</div>
++        </div>
++        <span class="rcard-chip" id="sales-chip">Not added</span>
++      </div>
+ 
+-    <div class="upload-zone" id="pos-upload-zone">
+-      <input type="file" id="pos-file-input" accept=".xlsx,.xls,.csv">
+-      <div class="upload-icon">📊</div>
+-      <h3>Tap to pick your POS export</h3>
+-      <p>.xlsx or .csv from your POS system</p>
+-      <div class="file-name hidden" id="pos-file-name"></div>
++      <div class="rcard-map">
++        <span class="rcard-map-text" id="home-mapping-status">No mapping file yet</span>
++        <button type="button" class="rcard-link" id="btn-toggle-mapping">View</button>
++        <label class="rcard-link" id="sales-map-change">
++          <span id="sales-map-change-text">Add</span>
++          <input type="file" id="mapping-file-input" accept=".xlsx,.xls" hidden>
++        </label>
++      </div>
++      <div class="mapping-summary-rows hidden" id="mapping-summary-rows"></div>
++
++      <div class="upload-zone" id="pos-upload-zone">
++        <input type="file" id="pos-file-input" accept=".xlsx,.xls,.csv">
++        <div class="upload-icon">📊</div>
++        <h3>Tap to pick your sales file</h3>
++        <p>.xlsx or .csv from your POS system</p>
++        <div class="file-name hidden" id="pos-file-name"></div>
++      </div>
+     </div>
+ 
+-    <!-- ── STEP 2: Opportunity Register (optional) ─────────── -->
+-    <div style="margin-top:14px">
+-
+-      <button id="opp-expand-btn"
+-        onclick="oppExpandSection()"
+-        style="width:100%;padding:12px 16px;
+-               background:rgba(26,122,122,0.18);
+-               border:1.5px dashed rgba(74,191,191,0.6);
+-               border-radius:10px;color:#4ABFBF;
+-               font-family:inherit;font-size:13px;font-weight:600;
+-               cursor:pointer;text-align:left;letter-spacing:0.2px">
+-        + Step 2 — Upload Opportunity Register (optional)
+-      </button>
+-
+-      <div id="opp-expanded"
+-        style="display:none;margin-top:10px;
+-               background:#0f1e30;
+-               border:1px solid rgba(74,191,191,0.2);
+-               border-radius:10px;padding:14px">
+-
+-        <p style="font-size:12px;color:rgba(255,255,255,0.55);
+-                  margin-bottom:12px;line-height:1.6;font-family:inherit">
+-          Your NP register — fills when a customer visits but doesn't buy.
+-          Generates the <strong style="color:#4ABFBF">Opportunity Report</strong>
+-          alongside your sales report. Optional.
+-        </p>
+-
+-        <!-- Mapping status row -->
+-        <div style="display:flex;align-items:center;
+-                    background:rgba(255,255,255,0.05);
+-                    border:1px solid rgba(255,255,255,0.08);
+-                    border-radius:7px;padding:9px 12px;margin-bottom:12px">
+-          <span id="opp-mapping-label"
+-            style="flex:1;font-size:12px;font-family:inherit;
+-                   color:rgba(255,255,255,0.4)">
+-            No mapping template — auto-detection will be used
+-          </span>
++    <!-- ── CARD 2: OPPORTUNITY (NP register) ───────────────── -->
++    <div class="rcard rcard-opp" id="card-opp">
++      <div class="rcard-head">
++        <span class="rcard-icon">📋</span>
++        <div class="rcard-titles">
++          <div class="rcard-title">Opportunity Report</div>
++          <div class="rcard-sub">Your NP (no-purchase) register</div>
+         </div>
++        <span class="rcard-chip" id="opp-chip">Not added</span>
++      </div>
+ 
+-        <!-- NP file drop zone — identical structure to POS zone -->
+-        <div id="opp-drop-zone"
+-          onclick="document.getElementById('opp-file-input').click()"
+-          ondragover="event.preventDefault();this.style.borderColor='#4ABFBF'"
+-          ondragleave="this.style.borderColor='rgba(74,191,191,0.5)'"
+-          ondrop="oppHandleDropUpfront(event)"
+-          style="border:2px dashed rgba(74,191,191,0.5);
+-                 border-radius:10px;padding:24px 16px;
+-                 text-align:center;cursor:pointer;
+-                 background:rgba(255,255,255,0.03)">
+-          <div style="font-size:28px;margin-bottom:6px;opacity:0.7">📋</div>
+-          <div id="opp-drop-label"
+-            style="font-size:14px;font-weight:600;font-family:inherit;
+-                   color:#4ABFBF;margin-bottom:4px">
+-            Tap to upload NP Register
+-          </div>
+-          <div style="font-size:12px;font-family:inherit;
+-                      color:rgba(255,255,255,0.35)">.xlsx, .xls, .csv</div>
+-        </div>
+-        <input type="file" id="opp-file-input" accept=".xlsx,.xls,.csv"
+-          style="display:none" onchange="oppSelectFileUpfront(this)">
+-
+-        <!-- Selected file indicator -->
+-        <div id="opp-file-selected"
+-          style="display:none;margin-top:10px;padding:9px 12px;
+-                 background:rgba(26,107,69,0.3);
+-                 border:1px solid rgba(110,232,168,0.3);
+-                 border-radius:7px;font-size:12px;font-family:inherit;
+-                 color:#6de8a8;font-weight:600">
+-        </div>
++      <div class="rcard-map">
++        <span class="rcard-map-text" id="opp-mapping-label">No mapping file — columns will be auto-detected</span>
++        <label class="rcard-link" id="opp-map-change">
++          <span id="opp-map-change-text">Add</span>
++          <input type="file" id="opp-mapping-file-input" accept=".xlsx,.xls" hidden>
++        </label>
++      </div>
+ 
++      <div class="upload-zone" id="opp-upload-zone">
++        <input type="file" id="opp-file-input" accept=".xlsx,.xls,.csv">
++        <div class="upload-icon">📋</div>
++        <h3>Tap to pick your NP register</h3>
++        <p>.xlsx, .xls or .csv</p>
++        <div class="file-name hidden" id="opp-file-name"></div>
+       </div>
+     </div>
+-    <!-- ── END OPPORTUNITY SECTION ─────────────────────────────── -->
++
++    <div class="rcard-warn hidden" id="generate-hint"></div>
+ 
+     <button class="btn btn-primary mt-16" id="btn-generate" disabled>
+       Generate Report
+@@ -336,7 +266,7 @@
+ 
+     <div class="drawer-actions">
+       <button class="btn btn-primary" id="btn-drawer-upload">
+-        ＋ Upload new POS file
++        ＋ New report
+       </button>
+       <button class="btn btn-ghost mt-8" id="btn-drawer-change-store">
+         Change store
+@@ -465,7 +395,7 @@
+   </div>
+ 
+   <!-- Branding footer — always visible on all screens -->
+-  <div class="brand-footer">Powered by <strong>StoreIntel</strong> · Your data never leaves this device · <span style="opacity:0.5">v63</span></div>
++  <div class="brand-footer">Powered by <strong>StoreIntel</strong> · Your data never leaves this device · <span style="opacity:0.5">v66</span></div>
+ 
+ </div><!-- /#app -->
+ 
+@@ -478,9 +408,9 @@
+ <script src="engine/date_filter.js"></script>
+ <script src="app.js"></script>
+ <!-- Opportunity Report engine (v57) -->
+-<script src="engine/ingestion_opp_v1.2.js"></script>
+-<script src="engine/analysis_opp_v1.1.js"></script>
+-<script src="engine/renderer_opp_pwa_v1.3.js"></script>
++<script src="engine/ingestion_opp_v1.3.js"></script>
++<script src="engine/analysis_opp_v1.2.js"></script>
++<script src="engine/renderer_opp_pwa_v1.5.js"></script>
+ <script src="engine/app_opp_v56.js"></script>
+ </body>
+ </html>
+diff --git a/style.css b/style.css
+index e1b6456..b162ccc 100644
+--- a/style.css
++++ b/style.css
+@@ -1938,3 +1938,55 @@ body[data-report-view="opp"] .rpt-header {
+   border-color: var(--teal);
+   color: #fff;
+ }
++
++/* ══════════════════════════════════════════════════════════════
++   v64 — ONE-PAGE UPLOAD: two report cards (Sales + Opportunity)
++   Either card alone can generate a report; both = toggle view.
++   ══════════════════════════════════════════════════════════════ */
++.rcard {
++  background: var(--navy-mid); border-radius: var(--radius);
++  padding: 14px; margin-bottom: 14px;
++  border-left: 4px solid var(--amber);
++}
++.rcard-opp { border-left-color: #4ABFBF; }
++.rcard-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
++.rcard-icon { font-size: 22px; flex-shrink: 0; }
++.rcard-titles { flex: 1; min-width: 0; }
++.rcard-title { font-size: 15px; font-weight: 700; color: var(--white); }
++.rcard-sub   { font-size: 12px; color: var(--grey); }
++.rcard-chip {
++  font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 12px;
++  background: var(--navy-light); color: var(--grey); white-space: nowrap;
++}
++.rcard-chip.ready { background: rgba(110,232,168,0.15); color: #6de8a8; }
++.rcard-chip.warn  { background: rgba(232,160,64,0.18);  color: #f0b45a; }
++.rcard-map {
++  display: flex; align-items: center; gap: 10px;
++  background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
++  border-radius: 8px; padding: 8px 10px; margin-bottom: 10px;
++}
++.rcard-map-text {
++  flex: 1; min-width: 0; font-size: 12px; color: var(--grey); line-height: 1.4;
++  white-space: normal; word-break: break-word;
++}
++.rcard-map-text.ok   { color: #6de8a8; }
++.rcard-map-text.need { color: #f0b45a; }
++.rcard-link {
++  background: none; border: none; padding: 2px 0; cursor: pointer;
++  font-family: inherit; font-size: 12px; font-weight: 700;
++  color: var(--amber); white-space: nowrap;
++}
++.rcard-opp .rcard-link { color: #4ABFBF; }
++.rcard .upload-zone { padding: 20px 16px; margin-bottom: 0; }
++.rcard-opp .upload-zone { border-color: rgba(74,191,191,0.45); }
++.rcard-opp .upload-zone:hover, .rcard-opp .upload-zone.drag-over { border-color: #4ABFBF; }
++.rcard-opp .file-name { color: #4ABFBF; }
++.rcard .mapping-summary-rows { margin: -2px 0 10px; }
++.rcard-warn {
++  font-size: 12px; line-height: 1.5; color: #f0b45a;
++  background: rgba(232,160,64,0.1); border: 1px solid rgba(232,160,64,0.3);
++  border-radius: 8px; padding: 9px 12px; margin: 0 0 4px;
++}
++.rpt-note {
++  font-size: 11px; line-height: 1.5; color: #f0b45a; margin-top: 4px;
++}
+diff --git a/sw.js b/sw.js
+index df19ba1..dfbdf6d 100644
+--- a/sw.js
++++ b/sw.js
+@@ -1,88 +1,82 @@
+ /**
+  * StoreIntel Service Worker
+- * Version: v63
+- * Date:    2026-07-28
+- * Change:  CACHE_NAME bumped storeintel-v55 → storeintel-v63 (forces old
+- *          cached files, including the broken app.js/renderer, to be
+- *          discarded on next load).
+- *          FILES_TO_CACHE corrected — it was still listing
+- *          'renderer_opp_v1.0.js' and 'app_opp_v55.js', which do not match
+- *          the files actually referenced in index.html
+- *          ('renderer_opp_pwa_v1.3.js' and 'app_opp_v56.js'). This mismatch
+- *          meant the service worker was never caching the right files for
+- *          offline use — now fixed to match index.html exactly.
++ * Version: v66
++ * Date:    2026-12-02
++ * v66:     cache storeintel-v66; renderer_opp_pwa v1.5 (Today section removed, fixes kept).
++ * v65:     cache storeintel-v65; ingestion_opp v1.3, analysis_opp v1.2, renderer_opp_pwa v1.4 (Today section).
++ * v64:     cache storeintel-v64.
++ *          FIX: every path in FILES_TO_CACHE was origin-absolute
++ *          ('/index.html', '/app.js' …). The app is served from
++ *          /storeintel/, so those resolved to sada0212.github.io/index.html
++ *          etc. — 404s. cache.addAll() rejects if ANY file 404s, so the
++ *          service worker never finished installing and offline mode has
++ *          not actually worked. Paths are now relative to this file
++ *          ('./index.html'), which always resolves inside /storeintel/.
+  */
+-const CACHE_NAME = 'storeintel-v63';
++const CACHE_NAME = 'storeintel-v66';
+ const FILES_TO_CACHE = [
+-  '/',
+-  '/index.html',
+-  '/app.js',
+-  '/style.css',
+-  '/manifest.json',
+-  '/libs/xlsx.full.min.js',
+-  // POS engine (existing)
+-  '/engine/ingestion.js',
+-  '/engine/analysis.js',
+-  '/engine/renderer.js',
+-  '/engine/date_filter.js',
+-  // Opportunity Report engine (v63 — corrected filenames)
+-  '/engine/ingestion_opp_v1.2.js',
+-  '/engine/analysis_opp_v1.1.js',
+-  '/engine/renderer_opp_pwa_v1.3.js',
+-  '/engine/app_opp_v56.js',
++  './',
++  './index.html',
++  './app.js',
++  './style.css',
++  './manifest.json',
++  './libs/xlsx.full.min.js',
++  // POS engine
++  './engine/ingestion.js',
++  './engine/analysis.js',
++  './engine/renderer.js',
++  './engine/date_filter.js',
++  // Opportunity Report engine
++  './engine/ingestion_opp_v1.3.js',
++  './engine/analysis_opp_v1.2.js',
++  './engine/renderer_opp_pwa_v1.5.js',
++  './engine/app_opp_v56.js',
+   // Icons
+-  '/icons/icon-192.png',
+-  '/icons/icon-512.png',
++  './icons/icon-192.png',
++  './icons/icon-256.png',
++  './icons/icon-512.png',
+ ];
++
+ // ── Install: cache all files ──────────────────────────────────────
+ self.addEventListener('install', event => {
+   event.waitUntil(
+     caches.open(CACHE_NAME).then(cache => {
+-      console.log('[SW v63] Caching app shell and Opp engine files');
++      console.log('[SW v66] Caching app shell and engine files');
+       return cache.addAll(FILES_TO_CACHE);
+     })
+   );
+-  // Take control immediately — don't wait for old SW to die
+   self.skipWaiting();
+ });
++
+ // ── Activate: delete old caches ───────────────────────────────────
+ self.addEventListener('activate', event => {
+   event.waitUntil(
+-    caches.keys().then(cacheNames => {
+-      return Promise.all(
+-        cacheNames
+-          .filter(name => name !== CACHE_NAME)
+-          .map(name => {
+-            console.log('[SW v63] Deleting old cache:', name);
+-            return caches.delete(name);
+-          })
+-      );
+-    })
++    caches.keys().then(names => Promise.all(
++      names.filter(n => n !== CACHE_NAME).map(n => {
++        console.log('[SW v66] Deleting old cache:', n);
++        return caches.delete(n);
++      })
++    ))
+   );
+-  // Take control of all open clients
+   self.clients.claim();
+ });
++
+ // ── Fetch: cache-first, network fallback ─────────────────────────
+ self.addEventListener('fetch', event => {
+-  // Only handle same-origin GET requests
+   if (event.request.method !== 'GET') return;
+   if (!event.request.url.startsWith(self.location.origin)) return;
+   event.respondWith(
+     caches.match(event.request).then(cached => {
+       if (cached) return cached;
+       return fetch(event.request).then(response => {
+-        // Cache valid responses
+         if (response && response.status === 200 && response.type === 'basic') {
+-          const responseClone = response.clone();
+-          caches.open(CACHE_NAME).then(cache => {
+-            cache.put(event.request, responseClone);
+-          });
++          const clone = response.clone();
++          caches.open(CACHE_NAME).then(cache => cache.put(event.request, clone));
+         }
+         return response;
+       }).catch(() => {
+-        // Offline fallback: return index.html for navigation requests
+         if (event.request.mode === 'navigate') {
+-          return caches.match('/index.html');
++          return caches.match('./index.html');
+         }
+       });
+     })

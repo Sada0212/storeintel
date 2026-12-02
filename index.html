@@ -74,48 +74,13 @@
       </div>
     </div>
 
-    <!-- Step 2: Upload mapping file -->
-    <div class="setup-step">
-      <div class="setup-step-num">2</div>
-      <div class="setup-step-body">
-        <div class="setup-step-title">Upload your column mapping file</div>
-        <div class="setup-step-hint">
-          This is the <strong>StoreIntel_Column_Mapping_Template.xlsx</strong>
-          you filled in for your desktop setup. WhatsApp it to yourself and pick it here.
-        </div>
-        <div class="upload-zone small" id="mapping-upload-zone">
-          <input type="file" id="mapping-file-input" accept=".xlsx,.xls">
-          <div class="upload-icon" style="font-size:24px">📋</div>
-          <div class="upload-zone-text">Tap to pick mapping file</div>
-          <div class="file-name hidden" id="mapping-file-name"></div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Step 3: Opportunity mapping (optional) -->
-    <div class="setup-step" id="opp-setup-step">
-      <div class="setup-step-num" style="background:var(--teal,#1A7A7A)">3</div>
-      <div class="setup-step-body">
-        <div class="setup-step-title">
-          Opportunity Register mapping
-          <span style="font-size:11px;font-weight:400;color:var(--grey);margin-left:6px">optional</span>
-        </div>
-        <div class="setup-step-hint">
-          If your staff records no-purchase visits, upload the
-          <strong>StoreIntel_Opportunity_Mapping_Template.xlsx</strong> here.
-          Skip if you don't have an NP register.
-        </div>
-        <div class="upload-zone small" id="opp-mapping-upload-zone">
-          <input type="file" id="opp-mapping-file-input" accept=".xlsx,.xls">
-          <div class="upload-icon" style="font-size:24px">📋</div>
-          <div class="upload-zone-text">Tap to pick Opportunity mapping file</div>
-          <div class="file-name hidden" id="opp-mapping-file-name" style="white-space:normal;word-break:break-word;overflow-wrap:break-word;overflow:visible;text-overflow:clip;font-size:11px;line-height:1.5;max-width:100%"></div>
-        </div>
-      </div>
-    </div>
+    <p class="setup-step-hint" style="text-align:center;margin:4px 8px 0">
+      Next you'll see one page where you can add your sales file,
+      your no-purchase (NP) register, or both.
+    </p>
 
     <button class="btn btn-primary mt-16" id="btn-setup-continue" disabled>
-      Read Mapping & Continue →
+      Continue →
     </button>
 
     <p class="text-sm text-grey mt-8" style="text-align:center">
@@ -199,109 +164,74 @@
         <div class="store-card-name" id="home-store-name"></div>
         <div class="store-card-status">
           <span class="status-dot online" style="display:inline-block"></span>
-          <span id="home-mapping-status">Mapping ready</span>
+          <span id="home-store-status">Ready to upload</span>
         </div>
       </div>
       <button class="store-card-reset" id="btn-reset-store" title="Change store">✎</button>
     </div>
 
-    <!-- Mapped fields summary (collapsed) -->
-    <div class="mapping-summary" id="mapping-summary">
-      <div class="mapping-summary-title" id="btn-toggle-mapping">
-        View column mapping ▾
+    <!-- ══ v64: ONE PAGE, TWO CARDS — upload either one or both ══ -->
+    <div class="section-label">Add one file or both</div>
+
+    <!-- ── CARD 1: SALES (POS) ─────────────────────────────── -->
+    <div class="rcard rcard-sales" id="card-sales">
+      <div class="rcard-head">
+        <span class="rcard-icon">📊</span>
+        <div class="rcard-titles">
+          <div class="rcard-title">Sales Report</div>
+          <div class="rcard-sub">Your POS / billing export</div>
+        </div>
+        <span class="rcard-chip" id="sales-chip">Not added</span>
       </div>
-      <div class="mapping-summary-rows hidden" id="mapping-summary-rows">
-        <!-- populated by JS -->
+
+      <div class="rcard-map">
+        <span class="rcard-map-text" id="home-mapping-status">No mapping file yet</span>
+        <button type="button" class="rcard-link" id="btn-toggle-mapping">View</button>
+        <label class="rcard-link" id="sales-map-change">
+          <span id="sales-map-change-text">Add</span>
+          <input type="file" id="mapping-file-input" accept=".xlsx,.xls" hidden>
+        </label>
       </div>
-      <button class="btn-update-mapping" id="btn-update-mapping">
-        📋 Update mapping file
-      </button>
-    </div>
+      <div class="mapping-summary-rows hidden" id="mapping-summary-rows"></div>
 
-    <!-- ── STEP 1: POS file upload ─────────────────────────── -->
-    <div class="section-label">Step 1 — This month's sales export</div>
-
-    <div class="upload-zone" id="pos-upload-zone">
-      <input type="file" id="pos-file-input" accept=".xlsx,.xls,.csv">
-      <div class="upload-icon">📊</div>
-      <h3>Tap to pick your POS export</h3>
-      <p>.xlsx or .csv from your POS system</p>
-      <div class="file-name hidden" id="pos-file-name"></div>
-    </div>
-
-    <!-- ── STEP 2: Opportunity Register (optional) ─────────── -->
-    <div style="margin-top:14px">
-
-      <button id="opp-expand-btn"
-        onclick="oppExpandSection()"
-        style="width:100%;padding:12px 16px;
-               background:rgba(26,122,122,0.18);
-               border:1.5px dashed rgba(74,191,191,0.6);
-               border-radius:10px;color:#4ABFBF;
-               font-family:inherit;font-size:13px;font-weight:600;
-               cursor:pointer;text-align:left;letter-spacing:0.2px">
-        + Step 2 — Upload Opportunity Register (optional)
-      </button>
-
-      <div id="opp-expanded"
-        style="display:none;margin-top:10px;
-               background:#0f1e30;
-               border:1px solid rgba(74,191,191,0.2);
-               border-radius:10px;padding:14px">
-
-        <p style="font-size:12px;color:rgba(255,255,255,0.55);
-                  margin-bottom:12px;line-height:1.6;font-family:inherit">
-          Your NP register — fills when a customer visits but doesn't buy.
-          Generates the <strong style="color:#4ABFBF">Opportunity Report</strong>
-          alongside your sales report. Optional.
-        </p>
-
-        <!-- Mapping status row -->
-        <div style="display:flex;align-items:center;
-                    background:rgba(255,255,255,0.05);
-                    border:1px solid rgba(255,255,255,0.08);
-                    border-radius:7px;padding:9px 12px;margin-bottom:12px">
-          <span id="opp-mapping-label"
-            style="flex:1;font-size:12px;font-family:inherit;
-                   color:rgba(255,255,255,0.4)">
-            No mapping template — auto-detection will be used
-          </span>
-        </div>
-
-        <!-- NP file drop zone — identical structure to POS zone -->
-        <div id="opp-drop-zone"
-          onclick="document.getElementById('opp-file-input').click()"
-          ondragover="event.preventDefault();this.style.borderColor='#4ABFBF'"
-          ondragleave="this.style.borderColor='rgba(74,191,191,0.5)'"
-          ondrop="oppHandleDropUpfront(event)"
-          style="border:2px dashed rgba(74,191,191,0.5);
-                 border-radius:10px;padding:24px 16px;
-                 text-align:center;cursor:pointer;
-                 background:rgba(255,255,255,0.03)">
-          <div style="font-size:28px;margin-bottom:6px;opacity:0.7">📋</div>
-          <div id="opp-drop-label"
-            style="font-size:14px;font-weight:600;font-family:inherit;
-                   color:#4ABFBF;margin-bottom:4px">
-            Tap to upload NP Register
-          </div>
-          <div style="font-size:12px;font-family:inherit;
-                      color:rgba(255,255,255,0.35)">.xlsx, .xls, .csv</div>
-        </div>
-        <input type="file" id="opp-file-input" accept=".xlsx,.xls,.csv"
-          style="display:none" onchange="oppSelectFileUpfront(this)">
-
-        <!-- Selected file indicator -->
-        <div id="opp-file-selected"
-          style="display:none;margin-top:10px;padding:9px 12px;
-                 background:rgba(26,107,69,0.3);
-                 border:1px solid rgba(110,232,168,0.3);
-                 border-radius:7px;font-size:12px;font-family:inherit;
-                 color:#6de8a8;font-weight:600">
-        </div>
-
+      <div class="upload-zone" id="pos-upload-zone">
+        <input type="file" id="pos-file-input" accept=".xlsx,.xls,.csv">
+        <div class="upload-icon">📊</div>
+        <h3>Tap to pick your sales file</h3>
+        <p>.xlsx or .csv from your POS system</p>
+        <div class="file-name hidden" id="pos-file-name"></div>
       </div>
     </div>
-    <!-- ── END OPPORTUNITY SECTION ─────────────────────────────── -->
+
+    <!-- ── CARD 2: OPPORTUNITY (NP register) ───────────────── -->
+    <div class="rcard rcard-opp" id="card-opp">
+      <div class="rcard-head">
+        <span class="rcard-icon">📋</span>
+        <div class="rcard-titles">
+          <div class="rcard-title">Opportunity Report</div>
+          <div class="rcard-sub">Your NP (no-purchase) register</div>
+        </div>
+        <span class="rcard-chip" id="opp-chip">Not added</span>
+      </div>
+
+      <div class="rcard-map">
+        <span class="rcard-map-text" id="opp-mapping-label">No mapping file — columns will be auto-detected</span>
+        <label class="rcard-link" id="opp-map-change">
+          <span id="opp-map-change-text">Add</span>
+          <input type="file" id="opp-mapping-file-input" accept=".xlsx,.xls" hidden>
+        </label>
+      </div>
+
+      <div class="upload-zone" id="opp-upload-zone">
+        <input type="file" id="opp-file-input" accept=".xlsx,.xls,.csv">
+        <div class="upload-icon">📋</div>
+        <h3>Tap to pick your NP register</h3>
+        <p>.xlsx, .xls or .csv</p>
+        <div class="file-name hidden" id="opp-file-name"></div>
+      </div>
+    </div>
+
+    <div class="rcard-warn hidden" id="generate-hint"></div>
 
     <button class="btn btn-primary mt-16" id="btn-generate" disabled>
       Generate Report
@@ -336,7 +266,7 @@
 
     <div class="drawer-actions">
       <button class="btn btn-primary" id="btn-drawer-upload">
-        ＋ Upload new POS file
+        ＋ New report
       </button>
       <button class="btn btn-ghost mt-8" id="btn-drawer-change-store">
         Change store
@@ -465,7 +395,7 @@
   </div>
 
   <!-- Branding footer — always visible on all screens -->
-  <div class="brand-footer">Powered by <strong>StoreIntel</strong> · Your data never leaves this device · <span style="opacity:0.5">v63</span></div>
+  <div class="brand-footer">Powered by <strong>StoreIntel</strong> · Your data never leaves this device · <span style="opacity:0.5">v66</span></div>
 
 </div><!-- /#app -->
 
@@ -478,9 +408,9 @@
 <script src="engine/date_filter.js"></script>
 <script src="app.js"></script>
 <!-- Opportunity Report engine (v57) -->
-<script src="engine/ingestion_opp_v1.2.js"></script>
-<script src="engine/analysis_opp_v1.1.js"></script>
-<script src="engine/renderer_opp_pwa_v1.3.js"></script>
+<script src="engine/ingestion_opp_v1.3.js"></script>
+<script src="engine/analysis_opp_v1.2.js"></script>
+<script src="engine/renderer_opp_pwa_v1.5.js"></script>
 <script src="engine/app_opp_v56.js"></script>
 </body>
 </html>
